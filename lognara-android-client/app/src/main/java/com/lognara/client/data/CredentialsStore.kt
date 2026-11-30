@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.lognara.client.BuildConfig
-import java.io.IOException
 import java.security.UnrecoverableKeyException
 import java.util.concurrent.CancellationException
 import javax.crypto.AEADBadTagException
@@ -40,11 +39,7 @@ class CredentialsStore(
     }
 
     suspend fun load(): DeviceSession? = withContext(Dispatchers.IO) {
-        val preferences = try {
-            dataStore.data.first()
-        } catch (_: IOException) {
-            return@withContext null
-        }
+        val preferences = dataStore.data.first()
         val fields = listOf(
             preferences[SERVER_URL],
             preferences[USERNAME],

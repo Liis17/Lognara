@@ -66,6 +66,7 @@ fun HomeScreen(
                 "POST",
                 DeviceApiRoutes.ISSUE_SEARCH,
                 apiJson.encodeToJsonElement(IssueSearchRequest.serializer(), request),
+                rollingWindow = true,
             ).counts.open
         } catch (exception: CancellationException) {
             throw exception

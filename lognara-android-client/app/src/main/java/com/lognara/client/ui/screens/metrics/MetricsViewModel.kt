@@ -163,6 +163,7 @@ class MetricsViewModel(private val api: LognaraApi, private val session: DeviceS
             "POST",
             DeviceApiRoutes.SERIES_QUERY,
             apiJson.encodeToJsonElement(SeriesQuery.serializer(), query),
+            rollingWindow = true,
         )
     }
 
@@ -288,6 +289,7 @@ class MetricDetailsViewModel(
                     "POST",
                     DeviceApiRoutes.SERIES_QUERY,
                     apiJson.encodeToJsonElement(SeriesQuery.serializer(), request),
+                    rollingWindow = true,
                 )
                 _state.value = _state.value.copy(chart = DataLoadState.Content(chart))
             } catch (exception: CancellationException) {
