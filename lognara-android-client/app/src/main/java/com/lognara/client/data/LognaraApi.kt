@@ -4,6 +4,11 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
@@ -29,10 +34,23 @@ class LognaraApi(
         .followSslRedirects(false)
         .cache(null)
         .build(),
+    private val responseCache: DeviceResponseCache? = null,
+    private val hasNetwork: () -> Boolean = { true },
 ) {
     private val client = client.newBuilder().followRedirects(false).followSslRedirects(false).cache(null).build()
     @Volatile
+    private var activeSession: DeviceSession? = null
+    private val _unreachableSession = MutableStateFlow<DeviceSession?>(null)
+    val unreachableSession = _unreachableSession.asStateFlow()
+
+    @Volatile
     var onUnauthorized: ((DeviceSession) -> Unit)? = null
+
+    internal suspend fun activateSession(session: DeviceSession?) {
+        activeSession = session
+        _unreachableSession.value = null
+        responseCache?.activate(session)
+    }
 
     suspend fun pair(payload: PairPayload, deviceName: String): PairResult {
         val jsonBody = apiJson.encodeToString(PairRequest(payload.code, deviceName))
@@ -71,7 +89,10 @@ class LognaraApi(
             .header("Accept", "text/event-stream")
             .build()
         val source = EventSources.createFactory(client).newEventSource(request, object : EventSourceListener() {
-            override fun onOpen(eventSource: EventSource, response: Response) = listener.onOpen()
+            override fun onOpen(eventSource: EventSource, response: Response) {
+                updateReachability(session, reachable = true)
+                listener.onOpen()
+            }
 
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) =
                 listener.onEvent(type, data)
@@ -87,20 +108,46 @@ class LognaraApi(
         return LiveConnection { source.cancel() }
     }
 
-    suspend inline fun <reified T> authenticatedJson(
+    internal suspend inline fun <reified T> authenticatedJson(
         session: DeviceSession,
         method: String,
         path: String,
         body: JsonElement? = null,
-    ): T {
-        val responseBody = authenticated(session, method, path, body)
-        return try {
-            apiJson.decodeFromString<T>(responseBody)
-        } catch (_: SerializationException) {
-            throw ApiException.InvalidResponse
-        } catch (_: IllegalArgumentException) {
-            throw ApiException.InvalidResponse
+        rollingWindow: Boolean = false,
+    ): T = readJson(session, method, path, body, rollingWindow) { decodeJson<T>(it) }.value
+
+    internal suspend inline fun <reified T> authenticatedJsonWithRequest(
+        session: DeviceSession,
+        method: String,
+        path: String,
+        body: JsonElement,
+    ): DeviceJsonResult<T> = readJson(session, method, path, body, rollingWindow = true) { decodeJson<T>(it) }
+
+    private suspend fun <T> readJson(
+        session: DeviceSession,
+        method: String,
+        path: String,
+        body: JsonElement?,
+        rollingWindow: Boolean,
+        decode: (String) -> T,
+    ): DeviceJsonResult<T> {
+        val cache = responseCache?.takeIf { DeviceApiRoutes.isCacheableRead(method, path) }
+            ?: return DeviceJsonResult(decode(authenticated(session, method, path, body)), body)
+        val key = deviceResponseKey(method, path, body, rollingWindow)
+        val responseBody = try {
+            authenticated(session, method, path, body)
+        } catch (offline: ApiException.Offline) {
+            val snapshot = cache.read(session, key) ?: throw offline
+            val value = try {
+                decode(snapshot.body)
+            } catch (_: ApiException.InvalidResponse) {
+                throw offline
+            }
+            return DeviceJsonResult(value, snapshot.requestBody)
         }
+        val value = decode(responseBody)
+        cache.write(session, key, DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }))
+        return DeviceJsonResult(value, body)
     }
 
     suspend fun authenticated(
@@ -118,7 +165,20 @@ class LognaraApi(
         maxResponseBytes: Int = DATA_RESPONSE_BODY_BYTES,
     ): ApiHttpResponse {
         val request = authenticatedRequest(session, method, path, body)
-        val response = execute(request, maxResponseBytes, skipRedirectAndUnauthorizedBodies = true)
+        val response = try {
+            if (request.url.host !in setOf("localhost", "127.0.0.1") && !hasNetwork()) {
+                throw ApiException.Offline()
+            }
+            execute(request, maxResponseBytes, skipRedirectAndUnauthorizedBodies = true)
+        } catch (exception: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (exception is SSLException || (exception is ApiException && exception !is ApiException.Offline)) {
+                throw exception
+            }
+            updateReachability(session, reachable = false)
+            throw if (exception is ApiException.Offline) exception else ApiException.Offline(exception)
+        }
+        updateReachability(session, reachable = true)
         if (response.status in 300..399) throw ApiException.Redirect
         if (response.status == 401) {
             onUnauthorized?.invoke(session)
@@ -126,6 +186,10 @@ class LognaraApi(
         }
         if (response.status !in 200..299) throw ApiException.Server(response.status, decodeError(response.body))
         return response
+    }
+
+    private fun updateReachability(session: DeviceSession, reachable: Boolean) {
+        if (activeSession == session) _unreachableSession.value = if (reachable) null else session
     }
 
     private fun authenticatedRequest(
@@ -184,7 +248,15 @@ class LognaraApi(
                         val body = if (skipRedirectAndUnauthorizedBodies && (it.code == 401 || it.code in 300..399)) {
                             ""
                         } else {
-                            readBody(it, maxResponseBytes)
+                            try {
+                                readBody(it, maxResponseBytes)
+                            } catch (exception: IOException) {
+                                if (!skipRedirectAndUnauthorizedBodies || it.isSuccessful || exception is ApiException) {
+                                    throw exception
+                                }
+                                // An interrupted error body must not hide the HTTP status already received.
+                                ""
+                            }
                         }
                         ApiHttpResponse(it.code, body)
                     }
@@ -205,10 +277,13 @@ class LognaraApi(
     }
 }
 
-sealed class ApiException : IOException() {
+sealed class ApiException(cause: IOException? = null) : IOException(cause) {
+    class Offline(cause: IOException? = null) : ApiException(cause)
     data object Unauthorized : ApiException()
     data object InvalidResponse : ApiException()
     data object Redirect : ApiException()
     data object TooLarge : ApiException()
     data class Server(val status: Int, val code: String) : ApiException()
 }
+
+internal data class DeviceJsonResult<T>(val value: T, val requestBody: JsonElement?)

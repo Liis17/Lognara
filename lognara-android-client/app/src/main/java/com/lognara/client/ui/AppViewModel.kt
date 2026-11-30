@@ -24,16 +24,19 @@ import com.lognara.client.data.isCurrentUpdateRequest
 import com.lognara.client.data.isManifestChannelAllowed
 import java.io.IOException
 import java.io.File
-import java.net.SocketTimeoutException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
 data class PairingUiState(
     val isConnecting: Boolean = false,
@@ -168,7 +171,9 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         _isRestoring.value = true
         _credentialsRestoreError.value = false
         try {
-            _session.value = container.credentialsStore.load()
+            val restored = container.credentialsStore.load()
+            container.api.activateSession(restored)
+            _session.value = restored
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: Exception) {
@@ -386,8 +391,11 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
                     )
                     try {
                         container.credentialsStore.save(session)
+                        container.api.activateSession(session)
                         _session.value = session
                         _pairing.value = PairingUiState()
+                    } catch (exception: CancellationException) {
+                        throw exception
                     } catch (_: Exception) {
                         _pairing.value = PairingUiState(error = ConnectionError.Pair(PairError.Storage))
                     }
@@ -411,8 +419,6 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
                 _settings.value = SettingsUiState(error = SettingsError.Redirect)
             } catch (_: ApiException.Server) {
                 _settings.value = SettingsUiState(error = SettingsError.Server)
-            } catch (_: SocketTimeoutException) {
-                _settings.value = SettingsUiState(error = SettingsError.Network)
             } catch (_: IOException) {
                 _settings.value = SettingsUiState(error = SettingsError.Network)
             }
@@ -433,6 +439,8 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
             } catch (_: ApiException.Redirect) {
                 _settings.value = SettingsUiState(error = SettingsError.Redirect)
                 return@launch
+            } catch (exception: CancellationException) {
+                throw exception
             } catch (_: Exception) {
                 deviceMayRemain = true
             }
@@ -441,10 +449,17 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         }
     }
 
-    private suspend fun signOut() {
+    private suspend fun signOut() = withContext(NonCancellable) {
         try {
             container.credentialsStore.clear()
+        } catch (_: IOException) {
+            // CredentialsStore still clears the Keystore key in its finally block.
+        } catch (_: GeneralSecurityException) {
+            // The persistent credentials have already been cleared if DataStore was writable.
+        } catch (_: ProviderException) {
+            // A Keystore failure must not interrupt the local sign-out.
         } finally {
+            container.api.activateSession(null)
             _session.value = null
             _selectedEvents.value = emptyMap()
             _settings.value = SettingsUiState()

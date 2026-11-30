@@ -42,6 +42,7 @@
     <string name="nav_count_description">%1$s, открыто: %2$d</string>
     <string name="data_loading">Загружаем данные…</string>
     <string name="data_load_error">Не удалось загрузить данные. Проверьте подключение и повторите запрос.</string>
+    <string name="dock_offline">Нет связи с Dock. Показываются сохранённые данные, если они есть.</string>
     <string name="data_empty">Нет данных за выбранный период.</string>
     <string name="range_15m">15 мин</string>
     <string name="range_1h">1 ч</string>

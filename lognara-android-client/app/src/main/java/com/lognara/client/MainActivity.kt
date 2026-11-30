@@ -9,10 +9,20 @@ import android.graphics.Color
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.lognara.client.ui.AppViewModel
 import com.lognara.client.ui.AppNavigation
 import com.lognara.client.ui.theme.LognaraTheme
@@ -39,7 +49,23 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    AppNavigation(appViewModel)
+                    val session by appViewModel.session.collectAsStateWithLifecycle()
+                    val unreachableSession by appViewModel.container.api.unreachableSession.collectAsStateWithLifecycle()
+                    val offline = session != null && session == unreachableSession
+                    Column(if (offline) Modifier.fillMaxSize().statusBarsPadding() else Modifier.fillMaxSize()) {
+                        if (offline) {
+                            Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+                                Text(
+                                    text = stringResource(R.string.dock_offline),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            AppNavigation(appViewModel)
+                        }
+                    }
                 }
             }
         }

@@ -11,6 +11,42 @@ import org.junit.Test
 class LiveStreamControllerTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun callbacksFromStoppedStreamDoNotAffectNewConnection() = runTest {
+        val listeners = mutableListOf<LiveStreamListener>()
+        val received = mutableListOf<String>()
+        var status = LiveStatus.Disconnected
+        val controller = LiveStreamController(
+            scope = this,
+            openStream = { listener ->
+                listeners += listener
+                LiveConnection { }
+            },
+            checkSession = { },
+            onStatus = { status = it },
+            onEvent = { _, data -> received += data },
+        )
+
+        controller.start()
+        testScheduler.runCurrent()
+        controller.stop()
+        controller.start()
+        testScheduler.runCurrent()
+        val (old, current) = listeners
+
+        old.onOpen()
+        old.onEvent("logs", "stale")
+        assertEquals(LiveStatus.Connecting, status)
+        assertEquals(emptyList<String>(), received)
+
+        current.onOpen()
+        current.onEvent("logs", "fresh")
+        assertEquals(LiveStatus.Connected, status)
+        assertEquals(listOf("fresh"), received)
+        controller.stop()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun stoppingDuringBackoffPreventsAnotherConnection() = runTest {
         var connections = 0
         var sessionChecks = 0

@@ -24,6 +24,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 
 data class LogPageData(
@@ -164,15 +165,18 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         _state.value = _state.value.copy(result = DataLoadState.Loading, loadingMore = false, pagingError = false)
         loadJob = viewModelScope.launch {
             try {
-                val summary = api.authenticatedJson<SummaryResponse>(
+                val result = api.authenticatedJsonWithRequest<SummaryResponse>(
                     session,
                     "POST",
                     DeviceApiRoutes.SUMMARY,
                     apiJson.encodeToJsonElement(SummaryRequest.serializer(), request),
                 )
+                val summary = result.value
+                val effectiveRequest = result.requestBody?.let { apiJson.decodeFromJsonElement<SummaryRequest>(it) }
+                    ?: request
                 val page = summary.page ?: SearchResponse(emptyList(), null, summary.as_of)
                 _state.value = _state.value.copy(
-                    result = DataLoadState.Content(LogPageData(summary, page.events, page.next_cursor, request)),
+                    result = DataLoadState.Content(LogPageData(summary, page.events, page.next_cursor, effectiveRequest)),
                 )
             } catch (exception: CancellationException) {
                 throw exception

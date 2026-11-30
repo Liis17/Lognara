@@ -39,6 +39,14 @@ object DeviceApiRoutes {
     const val SERIES_QUERY = "/api/series/query"
     const val DISCONNECT = "/api/devices/current"
 
+    internal fun isCacheableRead(method: String, path: String): Boolean = when (method) {
+        "GET" -> path in setOf(INFRASTRUCTURE, SERIES, FAVORITES, SERIES_SOURCES) ||
+            path.startsWith("$SERIES?") || path.startsWith("/api/traces/")
+        "POST" -> path in setOf(LOG_SEARCH, SUMMARY, GROUP_BY, ISSUE_SEARCH, SERIES_LOOKUP, SERIES_QUERY) ||
+            (path.startsWith("/api/issues/") && path.endsWith("/details"))
+        else -> false
+    }
+
     fun trace(traceId: String, from: String, to: String, cursor: String? = null): String =
         routeUrl()
             .addPathSegment("api")

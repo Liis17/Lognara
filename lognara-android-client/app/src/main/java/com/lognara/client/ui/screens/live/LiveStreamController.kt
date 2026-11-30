@@ -25,22 +25,22 @@ class LiveStreamController(
     private val waitBeforeRetry: suspend (Long) -> Unit = { delay(it) },
 ) {
     private var task: Job? = null
-    private var connection: LiveConnection? = null
+    private val generation = AtomicLong()
 
     fun start() {
         if (task?.isActive == true) return
-        task = scope.launch { reconnectLoop() }
+        val subscription = generation.incrementAndGet()
+        task = scope.launch { reconnectLoop(subscription) }
     }
 
     fun stop() {
-        connection?.cancel()
-        connection = null
+        generation.incrementAndGet()
         task?.cancel()
         task = null
         onStatus(LiveStatus.Disconnected)
     }
 
-    private suspend fun reconnectLoop() {
+    private suspend fun reconnectLoop(subscription: Long) {
         var backoffMs = 1_000L
         try {
             while (currentCoroutineContext().isActive) {
@@ -53,23 +53,26 @@ class LiveStreamController(
                     openedConnection = openStream(
                         LiveStreamListener(
                             onOpen = {
-                                retryDelay.set(1_000L)
-                                onStatus(LiveStatus.Connected)
+                                if (generation.get() == subscription && !ended.isCompleted) {
+                                    retryDelay.set(1_000L)
+                                    onStatus(LiveStatus.Connected)
+                                }
                             },
-                            onEvent = onEvent,
+                            onEvent = { type, data ->
+                                if (generation.get() == subscription && !ended.isCompleted) onEvent(type, data)
+                            },
                             onClosed = { ended.complete(null) },
                             onFailure = { status -> ended.complete(status) },
                         ),
                     )
-                    connection = openedConnection
                     ended.await()
                 } catch (exception: CancellationException) {
                     throw exception
                 } catch (_: Exception) {
                     null
                 } finally {
+                    ended.cancel()
                     openedConnection?.cancel()
-                    if (connection === openedConnection) connection = null
                 }
 
                 if (endCode == 401) break
@@ -89,9 +92,7 @@ class LiveStreamController(
                 backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
             }
         } finally {
-            connection?.cancel()
-            connection = null
-            onStatus(LiveStatus.Disconnected)
+            if (generation.get() == subscription) onStatus(LiveStatus.Disconnected)
         }
     }
 }

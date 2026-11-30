@@ -111,18 +111,24 @@ class IssuesViewModel(private val api: LognaraApi, private val session: DeviceSe
                     "POST",
                     DeviceApiRoutes.ISSUE_SEARCH,
                     apiJson.encodeToJsonElement(IssueSearchRequest.serializer(), request),
+                    rollingWindow = true,
                 )
-                val groups = api.authenticatedJson<GroupResponse>(
-                    session,
-                    "POST",
-                    DeviceApiRoutes.GROUP_BY,
-                    apiJson.encodeToJsonElement(GroupRequest.serializer(), servicesRequest),
-                )
+                val groups = try {
+                    api.authenticatedJson<GroupResponse>(
+                        session,
+                        "POST",
+                        DeviceApiRoutes.GROUP_BY,
+                        apiJson.encodeToJsonElement(GroupRequest.serializer(), servicesRequest),
+                        rollingWindow = true,
+                    ).groups
+                } catch (_: ApiException.Offline) {
+                    emptyList()
+                }
                 _state.value = _state.value.copy(
                     result = DataLoadState.Content(
                         IssuesPageData(
                             response = response,
-                            services = groups.groups.mapNotNull { it.values["service"] }.distinct().sorted(),
+                            services = groups.mapNotNull { it.values["service"] }.distinct().sorted(),
                         ),
                     ),
                 )
@@ -203,6 +209,7 @@ class IssueDetailsViewModel(
                     "POST",
                     DeviceApiRoutes.issueDetails(fingerprint),
                     apiJson.encodeToJsonElement(IssueDetailsRequest.serializer(), request),
+                    rollingWindow = true,
                 )
                 _state.value = _state.value.copy(result = DataLoadState.Content(response))
             } catch (exception: CancellationException) {
