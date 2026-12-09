@@ -305,7 +305,7 @@ Claude Code. Проверяй провайдера и harness по катало�
 | Ревью плана при основном агенте OpenAI | Opus 5.5+ (Anthropic/Claude Code) | medium |
 | Исполнитель по умолчанию: код, проверки, исправления | Luna 5+ (OpenAI/Codex) | max |
 | Альтернативный исполнитель | Haiku 5.5+ (Anthropic/Claude Code) | high |
-| Независимое ревью большого и сложного кода или по риску | Sonnet 5+ (Anthropic/Claude Code) | high |
+| Независимое ревью большого и сложного кода или по риску | Sonnet 5+ (Anthropic/Claude Code) | medium |
 | Необязательный эксперт сложной диагностики | Sol 6.1+ / Opus 5.5+, по возможности другой провайдер | medium |
 
 Luna max — сознательное предпочтение пользователя, не снижать effort ради
