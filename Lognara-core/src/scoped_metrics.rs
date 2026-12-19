@@ -1,4 +1,6 @@
 //! Индекс источников и серий по серверам; восстановление старого каталога до готовности core.
+mod lookup;
+
 use crate::{
     catalog::Catalog,
     definitions::{Definition, RuleSet},
@@ -506,21 +508,9 @@ pub struct Selection {
     pub node: NodeFilter,
 }
 impl Selection {
-    fn includes_name(&self, server: &str, service: &str, name: &str) -> bool {
+    fn includes_source(&self, server: &str, service: &str) -> bool {
         self.server.as_deref().is_none_or(|s| s == server)
             && self.service.as_deref().is_none_or(|s| s == service)
-            && self.keys.as_ref().is_none_or(|keys| {
-                keys.range(
-                    MetricKey {
-                        server: server.into(),
-                        service: service.into(),
-                        name: name.into(),
-                        origin: String::new(),
-                    }..,
-                )
-                .next()
-                .is_some_and(|k| k.server == server && k.service == service && k.name == name)
-            })
     }
 }
 pub async fn list(
@@ -540,40 +530,32 @@ pub async fn selected(
     if selection.keys.as_ref().is_some_and(BTreeSet::is_empty) {
         return Ok(ListResponse { metrics: vec![] });
     }
-    let filter = selection.clone();
-    let (mut metadata, definitions) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let catalog = core.journal.catalog.lock().unwrap();
-        let mut metadata = Metadata::default();
-        if filter.node.is_set() {
-            metadata = Metadata::load_nodes(&catalog, filter.node)?;
-        } else {
-            let mut statement = catalog.connection.prepare("SELECT server,service,name,origin,environment,first_seen,last_seen FROM scoped_series WHERE (?1 IS NULL OR server=?1) AND (?2 IS NULL OR service=?2)")?;
-            let rows = statement.query_map(params![filter.server,filter.service], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?)))?;
-            for row in rows {
-                let (server,service,name,origin,environment,first,last) = row?;
-                if filter.includes_name(&server,&service,&name) {
-                    metadata.names.insert((server,service,name,origin,environment),(first,last));
-                }
+    let (metadata, definitions, selection) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let wanted = selection.keys.as_ref().map(lookup::Wanted::new);
+        // Снимок уже получен. Сохраняем один захват каталога для всех порций обоих запросов.
+        let (mut metadata, definitions) = {
+            let catalog = core.journal.catalog.lock().unwrap();
+            if let Some(wanted) = &wanted {
+                wanted.read(&catalog, selection.node)?
+            } else {
+                full_metadata(&catalog, &selection)?
+            }
+        };
+        if let Some(active) = &snapshot.active {
+            if let Some(wanted) = wanted {
+                wanted.merge_active(&mut metadata, &active.scoped, selection.node);
+            } else {
+                merge_active(&mut metadata, &active.scoped, selection.node);
             }
         }
-        let mut definitions = vec![];
-        let mut statement = catalog.connection.prepare("SELECT server,service,name,body FROM series_definitions WHERE (?1 IS NULL OR server=?1) AND (?2 IS NULL OR service=?2)")?;
-        let rows = statement.query_map(params![filter.server,filter.service], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
-        for row in rows {
-            let (server,service,name,body) = row?;
-            if filter.includes_name(&server,&service,&name) { definitions.push(serde_json::from_str::<Definition>(&body)?); }
-        }
-        Ok((metadata, definitions))
+        Ok((metadata, definitions, selection))
     })
     .await
     .map_err(|e| crate::query::QueryError::Storage(e.into()))??;
-    if let Some(active) = &snapshot.active {
-        merge_active(&mut metadata, &active.scoped, selection.node);
-    }
     let mut metrics: BTreeMap<(String, String, String, String), Metric> = BTreeMap::new();
     let mut ranges: BTreeMap<(String, String, String, String), (i64, i64)> = BTreeMap::new();
     for ((server, service, name, origin, environment), (first, last)) in metadata.names {
-        if !selection.includes_name(&server, &service, &name) {
+        if !selection.includes_source(&server, &service) {
             continue;
         }
         let item = metrics
@@ -610,7 +592,7 @@ pub async fn selected(
         }
     }
     for definition in definitions {
-        if !selection.includes_name(&definition.server, &definition.service, &definition.name) {
+        if !selection.includes_source(&definition.server, &definition.service) {
             continue;
         }
         let origin = if definition.rule.is_some() {
@@ -667,4 +649,33 @@ pub async fn selected(
             })
             .collect(),
     })
+}
+
+/// Полный каталог для GET; отсутствие узла означает глобальные серии, в том числе старые.
+fn full_metadata(catalog: &Catalog, selection: &Selection) -> Result<(Metadata, Vec<Definition>)> {
+    let metadata = if selection.node.is_set() {
+        Metadata::load_nodes(catalog, selection.node)?
+    } else {
+        let mut metadata = Metadata::default();
+        let mut statement = catalog.connection.prepare("SELECT server,service,name,origin,environment,first_seen,last_seen FROM scoped_series WHERE (?1 IS NULL OR server=?1) AND (?2 IS NULL OR service=?2)")?;
+        let mut rows = statement.query(params![selection.server, selection.service])?;
+        while let Some(row) = rows.next()? {
+            let key = (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            );
+            metadata.names.insert(key, (row.get(5)?, row.get(6)?));
+        }
+        metadata
+    };
+    let mut definitions = Vec::new();
+    let mut statement = catalog.connection.prepare("SELECT body FROM series_definitions WHERE (?1 IS NULL OR server=?1) AND (?2 IS NULL OR service=?2)")?;
+    let mut rows = statement.query(params![selection.server, selection.service])?;
+    while let Some(row) = rows.next()? {
+        definitions.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+    }
+    Ok((metadata, definitions))
 }
