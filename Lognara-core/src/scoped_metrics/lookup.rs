@@ -106,3 +106,45 @@ impl<'a> Wanted<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relay_lookup_includes_unknown_agents_and_merges_seal_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&tmp.path().join("catalog.sqlite")).unwrap();
+        let key = (
+            "srv".to_owned(),
+            "api".to_owned(),
+            "t".to_owned(),
+            "gauge".to_owned(),
+            "prod".to_owned(),
+        );
+        let mut cold = Metadata::default();
+        cold.nodes.insert((7, 0, key.clone()), (20, 40));
+        cold.nodes.insert((8, 13, key.clone()), (10, 50));
+        cold.save(&catalog).unwrap();
+        let mut hot = Metadata::default();
+        hot.nodes.insert((7, 0, key.clone()), (30, 45));
+        let keys = [MetricKey {
+            server: "srv".into(),
+            service: "api".into(),
+            name: "t".into(),
+            origin: "gauge".into(),
+        }]
+        .into_iter()
+        .collect();
+        let wanted = Wanted::new(&keys);
+        for (node, range) in [
+            (NodeFilter::new(Some(7), None).unwrap(), Some((20, 45))),
+            (NodeFilter::new(None, Some(13)).unwrap(), Some((10, 50))),
+            (NodeFilter::new(Some(7), Some(13)).unwrap(), None),
+        ] {
+            let (mut rows, _) = wanted.read(&catalog, node).unwrap();
+            wanted.merge_active(&mut rows, &hot, node);
+            assert_eq!(rows.names.get(&key).copied(), range);
+            assert_eq!(rows.names.len(), usize::from(range.is_some()));
+        }
+    }
+}
