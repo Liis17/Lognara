@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use datafusion::arrow::array::{Array, RecordBatch, StringArray, TimestampNanosecondArray};
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
-use rusqlite::params;
+use rusqlite::{params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -141,30 +141,58 @@ impl Metadata {
             .or_insert((first, last));
     }
 
-    /// Имена из каталога узла по фильтру; старые строки без узла (0) под фильтр не попадают.
+    /// Один запрос на весь запрошенный срез. Без фильтра callers используют глобальный каталог.
     pub fn load_nodes(catalog: &Catalog, node: NodeFilter) -> Result<Self> {
         let mut view = Self::default();
-        let mut statement = catalog.connection.prepare(
-            "SELECT server,service,name,origin,environment,first_seen,last_seen FROM series_nodes
-             WHERE (?1 IS NULL OR relay_id=?1) AND (?2 IS NULL OR agent_id=?2)",
-        )?;
-        let rows = statement.query_map(params![node.relay_id, node.agent_id], |r| {
-            Ok((
-                (
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ),
-                (r.get::<_, i64>(5)?, r.get::<_, i64>(6)?),
-            ))
-        })?;
-        for row in rows {
-            let (scoped, (first, last)) = row?;
-            view.observe_range(scoped, first, last);
-        }
+        view.read_nodes(catalog, node, |_| true)?;
         Ok(view)
+    }
+
+    fn read_nodes(
+        &mut self,
+        catalog: &Catalog,
+        node: NodeFilter,
+        wanted: impl Fn((&str, &str, &str)) -> bool,
+    ) -> Result<()> {
+        let predicate = match (node.relay_id, node.agent_id) {
+            (Some(_), Some(_)) => " WHERE relay_id=? AND agent_id=?",
+            (Some(_), None) => " WHERE relay_id=?",
+            (None, Some(_)) => " WHERE agent_id=?",
+            (None, None) => "",
+        };
+        let sql = format!(
+            "SELECT server,service,name,origin,environment,first_seen,last_seen FROM series_nodes{predicate}"
+        );
+        let mut statement = catalog.connection.prepare_cached(&sql)?;
+        let mut rows = statement.query(params_from_iter(
+            [node.relay_id, node.agent_id].into_iter().flatten(),
+        ))?;
+        while let Some(row) = rows.next()? {
+            let name = (
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+            );
+            if wanted(name) {
+                self.observe_row(row)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_row(&mut self, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+        self.observe_range(
+            (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ),
+            row.get(5)?,
+            row.get(6)?,
+        );
+        Ok(())
     }
 
     pub fn save(&self, catalog: &Catalog) -> Result<()> {
