@@ -603,14 +603,21 @@ pub async fn selected(
             "counter"
         };
         let mut found = false;
-        for ((server, service, name, _), metric) in &mut metrics {
-            if server == &definition.server
-                && service == &definition.service
-                && name == &definition.name
+        let start = (
+            definition.server.clone(),
+            definition.service.clone(),
+            definition.name.clone(),
+            String::new(),
+        );
+        // В BTreeMap все origin одной точной тройки смежны, включая пустую строку.
+        for ((server, service, name, _), metric) in metrics.range_mut(start..) {
+            if (server, service, name)
+                != (&definition.server, &definition.service, &definition.name)
             {
-                metric.definition = Some(definition.clone());
-                found = true;
+                break;
             }
+            metric.definition = Some(definition.clone());
+            found = true;
         }
         // С фильтром узла определение без точек узла не выдаётся: иначе имя метрики уходит из скоупа.
         if !found && !selection.node.is_set() {
