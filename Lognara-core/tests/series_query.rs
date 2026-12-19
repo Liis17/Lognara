@@ -2035,6 +2035,40 @@ async fn assert_node_filters(router: &Router, from: &str, to: &str, ids: [i64; 4
     assert_eq!(status, StatusCode::OK);
     assert_eq!(metric_names(&reply), ["worker/jobs"]);
 
+    let key = json!({"server":"eu-prod-01","service":"worker","name":"jobs","origin":"counter"});
+    for (scope, expected) in [
+        (json!({"relay_id":relay_b}), 1),
+        (json!({"relay_id":relay_b,"agent_id":agent_b}), 1),
+        (json!({"relay_id":relay_a,"agent_id":agent_b}), 0),
+    ] {
+        let mut body = scope;
+        body["keys"] = json!([key]);
+        let (status, result) = send(
+            router,
+            "POST",
+            "/v1/series/lookup",
+            Some("query"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["metrics"].as_array().unwrap().len(), expected);
+    }
+    for invalid in [
+        json!({"relay_id":0,"keys":[]}),
+        json!({"agent_id":-1,"keys":[]}),
+    ] {
+        let (status, _) = send(
+            router,
+            "POST",
+            "/v1/series/lookup",
+            Some("query"),
+            Some(invalid),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     let alert = |extra: Value| {
         let mut body = json!({
             "server": "eu-prod-01",
@@ -2249,5 +2283,160 @@ async fn rollup_with_outdated_fingerprint_is_rebuilt_and_answers_stay_exact() {
         vec![(String::new(), 13.0)]
     );
     drop(router);
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn lookup_matches_grouped_catalog_across_origins_environments_and_sealing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = Core::open(config(dir.path(), 1000)).unwrap();
+    let server = "сервер-a";
+    let key = |name: &str, origin: &str| json!({"server":server,"service":"api","name":name,"origin":origin});
+    let mut keys: Vec<_> = (0..260)
+        .map(|i| key(&format!("missing{i:04}"), "counter"))
+        .collect();
+    for (name, origin) in [
+        ("both", "counter"),
+        ("both", "gauge"),
+        ("both", "gauge"),
+        ("only", "counter"),
+        ("only", "gauge"),
+        ("only.extra", "gauge"),
+        ("empty", "counter"),
+    ] {
+        keys.push(key(name, origin));
+    }
+    let router = api::router(core.clone());
+    for name in ["only", "both", "empty"] {
+        define(
+            &router,
+            json!({"server":server, "service":"api", "name":name, "kind":"delta","title":name}),
+        )
+        .await;
+    }
+    let now = OffsetDateTime::now_utc();
+    let first = (now - time::Duration::seconds(60))
+        .format(&Rfc3339)
+        .unwrap();
+    let last = now.format(&Rfc3339).unwrap();
+    let items = |id, stamp: &str, env: &str| {
+        let mut src = source_in_environment("api", None, env);
+        src.server = server.to_owned();
+        (
+            src,
+            vec![report(
+                id,
+                stamp,
+                json!({"both":1}),
+                json!({"both":1,"only":1,"only.extra":1}),
+            )],
+        )
+    };
+    let mut other = source_in_environment("api", None, "other");
+    other.server = "сервер-б".into();
+    core.journal
+        .accept(&batch(vec![
+            items(72001, &first, "prod"),
+            (
+                other,
+                vec![report(72003, &first, json!({"only":1}), json!({}))],
+            ),
+        ]))
+        .unwrap();
+    wait(|| core.snapshot().watermark >= 2);
+    drop(router);
+    let mut previous = None;
+    for stage in 0..4 {
+        let router = api::router(core.clone());
+        let listed = send_get(&router, "/v1/series?group_by=server").await;
+        let expected: Vec<_> = listed["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["server"] == server)
+            .cloned()
+            .collect();
+        let (status, response) = send(
+            &router,
+            "POST",
+            "/v1/series/lookup",
+            Some("query"),
+            Some(json!({"keys":keys})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let got = response["metrics"].as_array().unwrap();
+        assert_eq!(*got, expected);
+        assert_eq!(
+            got.iter()
+                .map(|m| (m["name"].as_str().unwrap(), m["origin"].as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [
+                ("both", "counter"),
+                ("both", "gauge"),
+                ("empty", "counter"),
+                ("only", "gauge"),
+                ("only.extra", "gauge")
+            ]
+        );
+        assert_eq!(got[0]["definition"]["title"], "both");
+        assert_eq!(got[1]["definition"]["title"], "both");
+        assert!(got[2]["first_seen"].is_null());
+        assert!(got[4]["definition"].is_null());
+        // При наличии gauge нельзя синтезировать counter из kind=delta, даже когда запрошен только counter.
+        let (_, wrong) = send(
+            &router,
+            "POST",
+            "/v1/series/lookup",
+            Some("query"),
+            Some(json!({"keys":[key("only","counter")]})),
+        )
+        .await;
+        assert_eq!(wrong["metrics"], json!([]));
+        let (_, scoped) = send(
+            &router,
+            "POST",
+            "/v1/series/lookup",
+            Some("query"),
+            Some(json!({"keys":keys,"relay_id":991})),
+        )
+        .await;
+        assert_eq!(scoped["metrics"], json!([]));
+        assert_eq!(
+            got[3]["environments"],
+            if stage < 2 {
+                json!(["prod"])
+            } else {
+                json!(["blue", "prod"])
+            }
+        );
+        assert_eq!(
+            parse_timestamp(got[3]["first_seen"].as_str().unwrap()).unwrap(),
+            parse_timestamp(&first).unwrap()
+        );
+        assert_eq!(
+            parse_timestamp(got[3]["last_seen"].as_str().unwrap()).unwrap(),
+            parse_timestamp(if stage < 2 { &first } else { &last }).unwrap()
+        );
+        if stage % 2 == 1 {
+            assert_eq!(previous.as_ref(), Some(&response));
+        }
+        previous = Some(response);
+        drop(router);
+        if stage == 1 {
+            // Один environment уже есть на диске, второй добавляется только в активном сегменте.
+            core.journal
+                .accept(&batch(vec![
+                    items(72004, &last, "prod"),
+                    items(72005, &last, "blue"),
+                ]))
+                .unwrap();
+            wait(|| core.snapshot().watermark >= 4);
+        } else if stage < 3 {
+            core.shutdown().unwrap();
+            drop(core);
+            core = Core::open(config(dir.path(), 1000)).unwrap();
+        }
+    }
     core.shutdown().unwrap();
 }
