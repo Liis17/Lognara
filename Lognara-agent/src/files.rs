@@ -1,7 +1,7 @@
 //! Файловый источник: durable append предшествует checkpoint.
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -601,9 +601,12 @@ impl Files {
                 .collect(),
         };
         let tmp = self.spool.join("sources.checkpoint.tmp");
-        let mut file = File::create(&tmp)?;
-        serde_json::to_writer(&mut file, &checkpoint).map_err(io::Error::other)?;
-        file.flush()?;
+        let file = File::create(&tmp)?;
+        {
+            let mut writer = BufWriter::new(&file);
+            serde_json::to_writer(&mut writer, &checkpoint).map_err(io::Error::other)?;
+            writer.flush()?;
+        }
         file.sync_all()?;
         fs::rename(tmp, self.spool.join("sources.checkpoint"))?;
         File::open(&self.spool)?.sync_all()?;
@@ -687,4 +690,35 @@ fn fingerprint(file: &mut File, offset: u64, length: usize) -> io::Result<Finger
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn buffered_flush_error_keeps_previous_checkpoint_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Files::load(dir.path().to_owned(), vec![]).unwrap();
+        files.save().unwrap();
+        let previous = fs::read(dir.path().join("sources.checkpoint")).unwrap();
+        let tmp = dir.path().join("sources.checkpoint.tmp");
+        // Пустой checkpoint помещается в буфер; ENOSPC приходит именно на flush.
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        files.dirty = true;
+        assert_eq!(files.save().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert!(files.dirty);
+        assert_eq!(
+            previous,
+            fs::read(dir.path().join("sources.checkpoint")).unwrap()
+        );
+        fs::remove_file(tmp).unwrap();
+        files.save().unwrap();
+        assert!(!files.dirty);
+        assert_eq!(
+            previous,
+            fs::read(dir.path().join("sources.checkpoint")).unwrap()
+        );
+        assert!(Files::load(dir.path().to_owned(), vec![]).is_ok());
+    }
 }
