@@ -134,6 +134,7 @@ class LognaraApi(
         val cache = responseCache?.takeIf { DeviceApiRoutes.isCacheableRead(method, path) }
             ?: return DeviceJsonResult(decode(authenticated(session, method, path, body)), body)
         val key = deviceResponseKey(method, path, body, rollingWindow)
+        val requestEpoch = cache.epoch
         val responseBody = try {
             authenticated(session, method, path, body)
         } catch (offline: ApiException.Offline) {
@@ -146,7 +147,8 @@ class LognaraApi(
             return DeviceJsonResult(value, snapshot.requestBody)
         }
         val value = decode(responseBody)
-        cache.write(session, key, DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }))
+        val snapshot = DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }, System.currentTimeMillis())
+        cache.write(session, key, snapshot, requestEpoch)
         return DeviceJsonResult(value, body)
     }
 

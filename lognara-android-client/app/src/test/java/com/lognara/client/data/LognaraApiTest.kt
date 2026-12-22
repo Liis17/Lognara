@@ -25,6 +25,7 @@ class LognaraApiTest {
     private lateinit var server: MockWebServer
     private lateinit var api: LognaraApi
     private lateinit var session: DeviceSession
+    private val cipher = TestResponseCipher()
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
@@ -85,12 +86,12 @@ class LognaraApiTest {
     @Test
     fun readReturnsLastSuccessfulResponseWhenNetworkDisappears() = runBlocking {
         val directory = temporaryFolder.newFolder()
-        api = LognaraApi(responseCache = DeviceResponseCache(directory))
+        api = LognaraApi(responseCache = DeviceResponseCache(directory, cipher))
         api.activateSession(session)
         server.enqueue(MockResponse.Builder().body("""{"keys":[]}""").build())
 
         val online = api.authenticatedJson<MetricFavoritesResponse>(session, "GET", DeviceApiRoutes.FAVORITES)
-        val offlineApi = LognaraApi(unreachableClient(), DeviceResponseCache(directory))
+        val offlineApi = LognaraApi(unreachableClient(), DeviceResponseCache(directory, cipher))
         offlineApi.activateSession(session)
 
         assertEquals(online, offlineApi.authenticatedJson<MetricFavoritesResponse>(session, "GET", DeviceApiRoutes.FAVORITES))
@@ -101,13 +102,13 @@ class LognaraApiTest {
     @Test
     fun rollingWindowRetainsOriginalRequestAndMatchesOnlyTheSameFiltersAndDuration() = runBlocking {
         val directory = temporaryFolder.newFolder()
-        api = LognaraApi(responseCache = DeviceResponseCache(directory))
+        api = LognaraApi(responseCache = DeviceResponseCache(directory, cipher))
         api.activateSession(session)
         server.enqueue(MockResponse.Builder().body("""{"total":42}""").build())
         val initial = logQuery("2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z")
         val latest = logQuery("2026-01-02T00:00:00Z", "2026-01-02T01:00:00Z")
         val online = api.authenticatedJsonWithRequest<JsonObject>(session, "POST", DeviceApiRoutes.SUMMARY, initial)
-        val offlineApi = LognaraApi(unreachableClient(), DeviceResponseCache(directory))
+        val offlineApi = LognaraApi(unreachableClient(), DeviceResponseCache(directory, cipher))
         offlineApi.activateSession(session)
 
         val cached = offlineApi.authenticatedJsonWithRequest<JsonObject>(session, "POST", DeviceApiRoutes.SUMMARY, latest)
@@ -128,7 +129,7 @@ class LognaraApiTest {
     @Test
     fun unrelatedSessionAndSignedOutSessionCannotReadOrRepopulateCache() = runBlocking {
         val directory = temporaryFolder.newFolder()
-        val cache = DeviceResponseCache(directory)
+        val cache = DeviceResponseCache(directory, cipher)
         val offlineApi = LognaraApi(unreachableClient(), cache)
         api = LognaraApi(responseCache = cache)
         api.activateSession(session)
@@ -149,7 +150,7 @@ class LognaraApiTest {
     @Test
     fun unauthorizedAndTlsErrorsDoNotReturnCachedData() = runBlocking {
         val directory = temporaryFolder.newFolder()
-        val cache = DeviceResponseCache(directory)
+        val cache = DeviceResponseCache(directory, cipher)
         api = LognaraApi(responseCache = cache)
         api.activateSession(session)
         server.enqueue(MockResponse.Builder().body("""{"keys":[]}""").build())
@@ -174,7 +175,7 @@ class LognaraApiTest {
     @Test
     fun corruptSnapshotAndOfflineMutationAreHandledAsCacheMisses() = runBlocking {
         val directory = temporaryFolder.newFolder()
-        val cache = DeviceResponseCache(directory)
+        val cache = DeviceResponseCache(directory, cipher)
         api = LognaraApi(responseCache = cache)
         api.activateSession(session)
         server.enqueue(MockResponse.Builder().body("""{"keys":[]}""").build())

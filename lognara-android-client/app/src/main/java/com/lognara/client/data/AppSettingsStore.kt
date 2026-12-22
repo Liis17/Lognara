@@ -29,6 +29,7 @@ data class AppSettings(
     val autoCheck: Boolean = true,
     val channel: UpdateChannel = UpdateChannel.Stable,
     val lastCheckAtMillis: Long? = null,
+    val cacheLimits: CacheLimits = CacheLimits(),
 )
 
 class AppSettingsStore(
@@ -42,6 +43,10 @@ class AppSettingsStore(
             autoCheck = preferences[AUTO_CHECK] ?: true,
             channel = UpdateChannel.from(preferences[CHANNEL] ?: defaultChannel.value),
             lastCheckAtMillis = preferences[LAST_CHECK_AT],
+            cacheLimits = CacheLimits(
+                maxBytes = preferences[CACHE_MAX_BYTES] ?: CacheLimits.DEFAULT_MAX_BYTES,
+                maxAgeMillis = preferences[CACHE_MAX_AGE],
+            ),
         )
     }
 
@@ -57,9 +62,22 @@ class AppSettingsStore(
         dataStore.edit { it[LAST_CHECK_AT] = millis }
     }
 
+    suspend fun setCacheLimits(limits: CacheLimits) {
+        dataStore.edit { preferences ->
+            preferences[CACHE_MAX_BYTES] = limits.maxBytes
+            if (limits.maxAgeMillis == null) {
+                preferences.remove(CACHE_MAX_AGE)
+            } else {
+                preferences[CACHE_MAX_AGE] = limits.maxAgeMillis
+            }
+        }
+    }
+
     private companion object {
         val AUTO_CHECK = booleanPreferencesKey("auto_check")
         val CHANNEL = stringPreferencesKey("update_channel")
         val LAST_CHECK_AT = longPreferencesKey("last_check_at")
+        val CACHE_MAX_BYTES = longPreferencesKey("cache_max_bytes")
+        val CACHE_MAX_AGE = longPreferencesKey("cache_max_age_ms")
     }
 }
