@@ -111,8 +111,22 @@ pub enum QueryError {
     NotReady,
     #[error("not found in range")]
     NotFound,
-    #[error("storage query failed")]
+    #[error("{}", storage_message(.0))]
     Storage(#[from] anyhow::Error),
+}
+
+impl QueryError {
+    pub(crate) fn is_memory_budget(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is::<columns::MemoryBudget>())
+    }
+}
+
+/// Наружу уходит только превышение бюджета, подробности остальных ошибок остаются в журнале.
+fn storage_message(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<columns::MemoryBudget>() {
+        Some(error) => error.to_string(),
+        None => "storage query failed".into(),
+    }
 }
 
 impl From<datafusion::common::DataFusionError> for QueryError {
@@ -566,6 +580,7 @@ pub(crate) fn segment_hits(
         .collect()
 }
 
+/// Единственное событие отдаётся и без слишком больших attributes: меньше страницы не бывает.
 pub(crate) fn hydrate(
     snapshot: &Snapshot,
     hits: &[Hit],
@@ -576,6 +591,7 @@ pub(crate) fn hydrate(
     for hit in hits {
         groups.entry(hit.source).or_default().push(hit.row_id);
     }
+    let omit_attributes = hits.len() == 1;
     let mut fetched = BTreeMap::new();
     for (source, mut ids) in groups {
         check_deadline(deadline)?;
@@ -585,6 +601,7 @@ pub(crate) fn hydrate(
             columns::read_rows_with_budget(
                 &snapshot.closed[source].path.join("logs.parquet"),
                 &ids,
+                omit_attributes,
                 &mut remaining,
             )?
         } else {
@@ -595,8 +612,12 @@ pub(crate) fn hydrate(
                     .iter()
                     .filter(|&&id| id >= offset && id < offset + batch.num_rows())
                 {
-                    columns::charge_row(batch, id - offset, &mut remaining)?;
-                    rows.extend(columns::decode(&batch.slice(id - offset, 1))?);
+                    rows.extend(columns::decode_row(
+                        batch,
+                        id - offset,
+                        omit_attributes,
+                        &mut remaining,
+                    )?);
                 }
                 offset += batch.num_rows();
             }
