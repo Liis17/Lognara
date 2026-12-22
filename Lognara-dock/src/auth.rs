@@ -44,11 +44,19 @@ impl LoginLimiter {
 
     pub fn failure(&self, username: &str) {
         let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= MAX_TRACKED {
+        if entries.len() >= MAX_TRACKED && !entries.contains_key(username) {
             entries.retain(|_, entry| entry.last.elapsed() < LOCKOUT);
         }
         if entries.len() >= MAX_TRACKED && !entries.contains_key(username) {
-            return;
+            // Самая давняя незаблокированная запись. Блокировка вытесняется, только если
+            // заблокированы все: это MAX_TRACKED * MAX_FAILURES проверок пароля за LOCKOUT.
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.count >= MAX_FAILURES, entry.last))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            }
         }
         let entry = entries.entry(username.to_owned()).or_insert(Failures {
             count: 0,
@@ -133,4 +141,27 @@ pub async fn logout(
         StatusCode::NO_CONTENT,
         [(SET_COOKIE, cookie(SESSION_COOKIE, "", 0))],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_limiter_still_counts_new_logins_and_keeps_active_lockouts() {
+        let limiter = LoginLimiter::default();
+        for _ in 0..MAX_FAILURES {
+            limiter.failure("locked");
+        }
+        for index in 0..MAX_TRACKED {
+            limiter.failure(&format!("noise-{index}"));
+        }
+        assert!(limiter.locked_for("target").is_none());
+        for _ in 0..MAX_FAILURES {
+            limiter.failure("target");
+        }
+        assert!(limiter.locked_for("target").is_some());
+        assert!(limiter.locked_for("locked").is_some());
+        assert_eq!(limiter.entries.lock().unwrap().len(), MAX_TRACKED);
+    }
 }
