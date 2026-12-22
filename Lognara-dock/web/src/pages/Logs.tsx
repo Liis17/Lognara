@@ -4,7 +4,7 @@ import { api, ApiError, errorText } from "../api";
 import DateRangePicker from "../components/DateRangePicker";
 import EventsChart from "../components/EventsChart";
 import Patterns from "../components/Patterns";
-import { appendHistory, contextBounds, eventBounds, eventsToCsv, LOG_LEVELS, matchesQuery, MAX_LIVE_ROWS,
+import { appendHistory, contextBounds, eventBounds, eventsToCsv, liveKey, LOG_LEVELS, matchesQuery, MAX_LIVE_ROWS,
   parseQuery, prependLive, sourceQuery } from "../logs";
 import type { ParsedQuery } from "../logs";
 import type { HistogramResponse, LogEvent, LogLevel, SearchRequest, SearchResponse, SummaryResponse } from "../types";
@@ -297,8 +297,9 @@ export default function Logs({ onUnauthorized }: { onUnauthorized: () => void })
       setStatus((current) => current === "core_error" ? current : "live");
       const oldest = Date.now() - (Date.parse(location.to) - Date.parse(location.from));
       const fresh = batch.filter((event) => {
-        if (seen.has(event.id)) return false;
-        seen.add(event.id);
+        const key = liveKey(event);
+        if (seen.has(key)) return false;
+        seen.add(key);
         return Date.parse(event.timestamp) >= oldest && matchesQuery(event, effectiveQuery);
       });
       matchedCount += fresh.length;

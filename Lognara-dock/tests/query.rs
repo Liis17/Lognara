@@ -749,7 +749,7 @@ async fn history_uses_a_longer_timeout_than_live() {
     let live = t
         .app
         .core
-        .search(now - time::Duration::minutes(5), now, 1000);
+        .search(now - time::Duration::minutes(5), now, 1000, None);
     let (history, live) = tokio::join!(history, live);
     assert_eq!(history.status, StatusCode::OK);
     assert_eq!(history.body, page());

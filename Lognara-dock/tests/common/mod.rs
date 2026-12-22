@@ -181,6 +181,8 @@ pub struct FakeCore {
     pub events: Mutex<Vec<Value>>,
     /// Поиск логов отвечает 503.
     pub failing: AtomicBool,
+    /// Предел суммы `attributes.size` страницы, 0 - без предела; одно событие отдаётся всегда.
+    pub page_budget: AtomicUsize,
     pub requests: AtomicUsize,
     /// Все полученные запросы по порядку.
     pub calls: Mutex<Vec<Call>>,
@@ -228,18 +230,28 @@ async fn observe(
         .await
 }
 
-async fn search(
-    State(core): State<Arc<FakeCore>>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    assert_eq!(body["limit"], 1000);
+async fn search(State(core): State<Arc<FakeCore>>, Json(body): Json<Value>) -> Response {
+    let limit = body["limit"].as_u64().unwrap() as usize;
+    assert!((1..=1000).contains(&limit));
     assert!(body["from"].as_str().unwrap().ends_with('Z'));
     if core.failing.load(Ordering::SeqCst) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    Ok(Json(
-        json!({ "events": *core.events.lock().unwrap(), "next_cursor": null, "as_of": "x" }),
-    ))
+    let start = body["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+    let events = core.events.lock().unwrap();
+    let end = (start + limit).min(events.len());
+    let page = &events[start..end];
+    let size: u64 = page
+        .iter()
+        .filter_map(|event| event["attributes"]["size"].as_u64())
+        .sum();
+    let budget = core.page_budget.load(Ordering::SeqCst) as u64;
+    if budget > 0 && size > budget && page.len() > 1 {
+        let body = json!({ "error": "search result exceeds memory budget; reduce page size" });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    }
+    let next = (end < events.len()).then(|| end.to_string());
+    Json(json!({ "events": page, "next_cursor": next, "as_of": "x" })).into_response()
 }
 
 /// Ответ core на `GET /v1/series`.
