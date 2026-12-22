@@ -1,6 +1,7 @@
 package com.lognara.client.ui.screens.logs
 
 import com.lognara.client.data.DeviceResponseCache
+import com.lognara.client.data.DeviceResponseSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LogEvent
 import com.lognara.client.data.TestResponseCipher
@@ -161,10 +162,36 @@ class LogsViewModelTest {
             assertTrue(cached.parts.single().fromCache)
             assertEquals(cached.value.summaryRequest?.from, cached.parts.single().from)
             viewModel.loadNextPage()
-            assertEquals("page-2", viewModel.awaitContent { it.value.events.isNotEmpty() }.value.events.single().id)
+            val cachedPage = viewModel.awaitContent { it.value.events.isNotEmpty() }
+            assertEquals("page-2", cachedPage.value.events.single().id)
+            assertEquals(cachedPage.parts[1], cachedPage.value.pageSnapshots["page-2"])
             assertEquals(2, server.requestCount)
         } finally {
             server.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun savedSearchWithTheSameFiltersForgetsClearedEvents() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        try {
+            val cache = DeviceResponseCache(temporaryFolder.newFolder(), TestResponseCipher())
+            val session = DeviceSession("https://dock.example", "lgd_test", "device-1", "alice")
+            val api = LognaraApi(OkHttpClient(), cache)
+            api.activateSession(session)
+            val body = apiJson.encodeToString(SearchResponse(listOf(logEvent("saved")), null, "2026-11-17T12:00:00Z"))
+            cache.write(session, "logs", DeviceResponseSnapshot(body, null, 1), cache.epoch)
+            val viewModel = SavedLogsViewModel(api, session)
+            val levels = LogLevel.entries.toSet()
+
+            viewModel.search("", "", levels, null)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { viewModel.result.first { it?.matched == 1 } } }
+            cache.clear()
+            viewModel.search("", "", levels, null)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { viewModel.result.first { it?.searched == 0 } } }
+        } finally {
             Dispatchers.resetMain()
         }
     }

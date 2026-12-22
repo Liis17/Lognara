@@ -3,6 +3,7 @@ package com.lognara.client.ui.screens.logs
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lognara.client.data.ApiException
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceApiRoutes
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LogEvent
@@ -35,6 +36,8 @@ data class LogPageData(
     val events: List<LogEvent>,
     val nextCursor: String?,
     val summaryRequest: SummaryRequest? = null,
+    /** Снимки догруженных страниц по id события; события первой страницы сюда не входят. */
+    val pageSnapshots: Map<String, DataSnapshot> = emptyMap(),
 )
 
 data class LogsUiState(
@@ -148,10 +151,14 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
                 val content = _state.value.result as? DataLoadState.Content ?: return@launch
                 val latest = content.value
                 val seen = latest.events.mapTo(HashSet()) { it.id }
-                val appended = latest.events + next.events.filter { seen.add(it.id) }
+                val added = next.events.filter { seen.add(it.id) }
                 _state.value = _state.value.copy(
                     result = content.copy(
-                        value = latest.copy(events = appended, nextCursor = next.next_cursor),
+                        value = latest.copy(
+                            events = latest.events + added,
+                            nextCursor = next.next_cursor,
+                            pageSnapshots = latest.pageSnapshots + added.associate { it.id to page.snapshot },
+                        ),
                         parts = content.parts + page.snapshot,
                     ),
                     pagingError = false,

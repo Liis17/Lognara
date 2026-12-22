@@ -43,14 +43,14 @@ class SavedLogsViewModel(private val api: LognaraApi, private val session: Devic
 
     /**
      * [range] отсчитывается от текущего времени, `null` ищет по всем сохранённым событиям.
-     * Без [force] прежний результат остаётся на экране, если фильтры не изменились.
+     * Поиск повторяется и для прежних фильтров: кеш мог измениться или быть очищен. Прежний результат
+     * остаётся на экране до готовности нового, только если фильтры те же.
      */
-    fun search(text: String, service: String, levels: Set<LogLevel>, range: DataRange?, force: Boolean) {
+    fun search(text: String, service: String, levels: Set<LogLevel>, range: DataRange?) {
         val filters = listOf(text, service, levels, range)
-        if (!force && filters == lastFilters) return
-        lastFilters = filters
         searchJob?.cancel()
-        _result.value = null
+        if (filters != lastFilters) _result.value = null
+        lastFilters = filters
         val filter = SavedLogFilter(text, service, levels, range?.let { Instant.now().minusSeconds(it.seconds) })
         searchJob = viewModelScope.launch { _result.value = api.searchSavedLogs(session, filter) }
     }

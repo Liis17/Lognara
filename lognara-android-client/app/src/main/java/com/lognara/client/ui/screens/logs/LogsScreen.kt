@@ -118,7 +118,7 @@ fun LogsScreen(
     val savedResult by savedLogs.result.collectAsStateWithLifecycle()
     fun search() {
         if (savedOnly) {
-            savedLogs.search(query, service, state.levels, savedRange, force = true)
+            savedLogs.search(query, service, state.levels, savedRange)
         } else {
             viewModel.search(query, service)
         }
@@ -127,7 +127,7 @@ fun LogsScreen(
     var serviceDraft by rememberSaveable { mutableStateOf("") }
     RefreshWhenDockReturns(api, session, state.result.awaitsDock && !savedOnly, state.result.isLoading, viewModel::reload)
     LaunchedEffect(savedOnly, savedRange, state.levels) {
-        if (savedOnly) savedLogs.search(query, service, state.levels, savedRange, force = false)
+        if (savedOnly) savedLogs.search(query, service, state.levels, savedRange)
     }
     val host = remember(session.serverUrl) {
         runCatching { URI(session.serverUrl).host }.getOrNull() ?: session.serverUrl
@@ -285,7 +285,7 @@ fun LogsScreen(
                             isLast = index == data.events.lastIndex,
                             modifier = Modifier.padding(horizontal = 16.dp),
                         ) {
-                            EventListRow(event = event, onClick = { onOpenEvent(event, result.parts.firstOrNull()) })
+                            EventListRow(event = event, onClick = { onOpenEvent(event, data.pageSnapshots[event.id] ?: result.parts.firstOrNull()) })
                         }
                     }
                     if (state.pagingError || data.nextCursor != null) {

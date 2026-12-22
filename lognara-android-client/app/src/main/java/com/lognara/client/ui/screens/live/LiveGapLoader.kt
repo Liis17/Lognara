@@ -1,5 +1,6 @@
 package com.lognara.client.ui.screens.live
 
+import com.lognara.client.data.ApiException
 import com.lognara.client.data.LogEvent
 import com.lognara.client.data.SearchRequest
 import com.lognara.client.data.SearchResponse
@@ -37,8 +38,9 @@ internal class LiveGapLoader(
             to = maxOf(now(), since).plus(FUTURE_SKEW).toString(),
             limit = PAGE_SIZE,
         )
+        var reachedReceived = false
         repeat(MAX_PAGES) { page ->
-            val response = fetch(request)
+            val response = fetchPage(request) { request = it }
             events += response.events
             val serverTime = instant(response.as_of)
             if (page == 0 && serverTime != null && serverTime >= Instant.parse(request.to)) {
@@ -47,12 +49,26 @@ internal class LiveGapLoader(
                 return@repeat
             }
             val cursor = response.next_cursor ?: return LiveGapOutcome.Complete
-            // Страницы идут от новых к старым, поэтому дальше только уже полученные события.
+            // Страницы идут от новых к старым: дальше только перекрытие с запоздавшими событиями.
             val oldest = response.events.lastOrNull()?.let { instant(it.timestamp) }
-            if (oldest != null && oldest < since) return LiveGapOutcome.Complete
+            if (oldest != null && oldest < since) reachedReceived = true
             request = request.copy(cursor = cursor)
         }
-        return LiveGapOutcome.Limited
+        return if (reachedReceived) LiveGapOutcome.Complete else LiveGapOutcome.Limited
+    }
+
+    /** Страница с крупными событиями может превысить допустимый размер ответа, тогда она уменьшается. */
+    private suspend fun fetchPage(request: SearchRequest, onReduced: (SearchRequest) -> Unit): SearchResponse {
+        var attempt = request
+        while (true) {
+            try {
+                return fetch(attempt)
+            } catch (exception: ApiException.TooLarge) {
+                if (attempt.limit <= 1) throw exception
+                attempt = attempt.copy(limit = attempt.limit / 2)
+                onReduced(attempt)
+            }
+        }
     }
 
     private companion object {

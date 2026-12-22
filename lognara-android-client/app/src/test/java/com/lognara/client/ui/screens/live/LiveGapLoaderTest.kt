@@ -37,10 +37,30 @@ class LiveGapLoaderTest {
     }
 
     @Test
-    fun stopsAfterReachingAlreadyReceivedEvents() = runTest {
-        val gap = loader { response(since.minusSeconds(1), "next") }.load(since)
+    fun overlapIsLoadedToTheEndOfTheWindow() = runTest {
+        val gap = loader {
+            if (requests.size == 1) response(since.minusSeconds(1), "next") else response(since.minusSeconds(90), null)
+        }.load(since)
         assertEquals(LiveGapOutcome.Complete, gap.outcome)
-        assertEquals(1, requests.size)
+        assertEquals(2, gap.events.size)
+    }
+
+    @Test
+    fun pageLimitInsideTheOverlapIsNotAnIncompleteGap() = runTest {
+        val gap = loader { response(since.minusSeconds(requests.size.toLong()), "next") }.load(since)
+        assertEquals(LiveGapOutcome.Complete, gap.outcome)
+        assertEquals(5, requests.size)
+    }
+
+    @Test
+    fun oversizedPagesAreRequestedInSmallerParts() = runTest {
+        val gap = loader { request ->
+            if (request.limit > 50) throw ApiException.TooLarge
+            response(now, if (request.cursor == null) "next" else null)
+        }.load(since)
+        assertEquals(LiveGapOutcome.Complete, gap.outcome)
+        assertEquals(2, gap.events.size)
+        assertEquals(listOf(200, 100, 50, 50), requests.map { it.limit })
     }
 
     @Test

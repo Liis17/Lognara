@@ -128,13 +128,18 @@ class IssuesViewModel(private val api: LognaraApi, private val session: DeviceSe
                 } catch (_: ApiException.Offline) {
                     null
                 }
+                // Без ответа со списком сервисов остаётся прежний список того же запроса как сохранённый.
+                val shown = _state.value.result as? DataLoadState.Content
+                val services = if (groups != null) {
+                    groups.value.groups.mapNotNull { it.values["service"] }.distinct().sorted()
+                } else {
+                    shown?.value?.services.orEmpty()
+                }
+                val servicesSnapshot = groups?.snapshot ?: shown?.parts?.getOrNull(1)?.copy(fromCache = true)
                 _state.value = _state.value.copy(
                     result = _state.value.result.loaded(
-                        IssuesPageData(
-                            response = response.value,
-                            services = groups?.value?.groups.orEmpty().mapNotNull { it.values["service"] }.distinct().sorted(),
-                        ),
-                        listOfNotNull(response.snapshot, groups?.snapshot),
+                        IssuesPageData(response = response.value, services = services),
+                        listOfNotNull(response.snapshot, servicesSnapshot),
                     ),
                 )
             } catch (exception: CancellationException) {

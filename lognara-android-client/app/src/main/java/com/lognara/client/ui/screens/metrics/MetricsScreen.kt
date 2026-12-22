@@ -363,12 +363,15 @@ private fun FavoriteMetricCard(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(metric, range, retry, refreshKey, isResumed) {
-        if (!isResumed || metric.definition?.enabled == false) return@LaunchedEffect
+        if (!isResumed) return@LaunchedEffect
+        if (metric.definition?.enabled == false) {
+            viewModel.setPreviewAwaitingDock(key, false)
+            return@LaunchedEffect
+        }
         preview = preview.startLoading(sameRequest = true)
         try {
             val result = viewModel.loadPreview(metric, range)
             preview = preview.loaded(result.value, listOf(result.snapshot))
-            if (!result.snapshot.fromCache) viewModel.setPreviewAwaitingDock(key, false)
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: ApiException.Unauthorized) {
@@ -376,13 +379,10 @@ private fun FavoriteMetricCard(
         } catch (exception: Exception) {
             preview = preview.failed(exception)
         }
+        // Только по итогу запроса: снятая на время загрузки метка перезапустила бы ожидание Dock.
+        viewModel.setPreviewAwaitingDock(key, preview.awaitsDock)
     }
 
-    val awaitsDock = preview.awaitsDock
-    DisposableEffect(key, awaitsDock) {
-        if (awaitsDock) viewModel.setPreviewAwaitingDock(key, true)
-        onDispose { }
-    }
     DisposableEffect(key) {
         onDispose { viewModel.setPreviewAwaitingDock(key, false) }
     }
