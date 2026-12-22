@@ -162,7 +162,8 @@ fn accept(
     // Только blocking worker. Одновременный повтор ждёт результата durable commit.
     let mut recent = resources.recent[key[0] as usize % resources.recent.len()]
         .lock()
-        .unwrap();
+        // Ключ добавляется последним, поэтому после паники список остаётся верным.
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if recent.contains(&key) {
         return Ok(0);
     }

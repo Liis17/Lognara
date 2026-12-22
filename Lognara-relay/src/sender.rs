@@ -21,6 +21,7 @@ pub struct Sender {
     resources: Arc<Resources>,
     shutdown: CancellationToken,
     flush_interval: Duration,
+    quarantine_after: Duration,
     batch_size: usize,
     replay_limit: usize,
 }
@@ -47,6 +48,7 @@ impl Sender {
             resources,
             shutdown,
             flush_interval: config.flush_interval,
+            quarantine_after: config.quarantine_after,
             batch_size: config.batch_size,
             replay_limit: config.sender_bytes().unwrap() - CODEC_WORKSPACE,
         }
@@ -98,7 +100,7 @@ impl Sender {
             let status = self.core.deliver(body.clone()).await;
             if !status.is_some_and(|s| s.is_success()) {
                 let mut archived = false;
-                if rejected.record(status.map_or(0, |s| s.as_u16())) {
+                if rejected.record(status.map_or(0, |s| s.as_u16()), self.quarantine_after) {
                     match self.spool.quarantine(body).await {
                         Ok(path) => {
                             error!(file = %path.display(), ?status, "batch quarantined after repeated rejection");

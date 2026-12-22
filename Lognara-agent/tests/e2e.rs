@@ -130,6 +130,7 @@ async fn start_agent(relay_url: Url, batch_size: usize, flush_interval: Duration
         relay_url,
         relay_token: "relay-secret".into(),
         heartbeat_interval: Duration::from_millis(100),
+        quarantine_after: Duration::ZERO,
     };
     let listener = TcpListener::bind(config.listen_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();

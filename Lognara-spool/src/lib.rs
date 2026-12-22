@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Error {
@@ -47,16 +48,22 @@ pub struct PendingBatch {
 
 /// Счётчик живёт только в пределах отправки одного тела.
 #[derive(Default)]
-pub struct Rejections(u8);
+pub struct Rejections {
+    count: u8,
+    since: Option<Instant>,
+}
 
 impl Rejections {
-    pub fn record(&mut self, status: u16) -> bool {
-        self.0 = if matches!(status, 400 | 413 | 422) {
-            self.0.saturating_add(1)
-        } else {
-            0
-        };
-        self.0 >= 6
+    /// `true`, если тело отвергнуто не меньше шести раз подряд и отказы длятся `after`:
+    /// короткая несовместимость при выкате не должна отправить в карантин всю очередь.
+    pub fn record(&mut self, status: u16, after: Duration) -> bool {
+        if !matches!(status, 400 | 413 | 422) {
+            *self = Self::default();
+            return false;
+        }
+        self.count = self.count.saturating_add(1);
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.count >= 6 && since.elapsed() >= after
     }
 }
 
@@ -528,6 +535,20 @@ fn parse_part(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_needs_consecutive_rejections_for_the_whole_period() {
+        let mut rejected = Rejections::default();
+        for _ in 0..5 {
+            assert!(!rejected.record(400, Duration::ZERO));
+        }
+        assert!(!rejected.record(503, Duration::ZERO));
+        for _ in 0..5 {
+            assert!(!rejected.record(413, Duration::ZERO));
+        }
+        assert!(!rejected.record(413, Duration::from_secs(300)));
+        assert!(rejected.record(413, Duration::ZERO));
+    }
 
     #[test]
     fn quarantine_restart_before_ack_keeps_both_copies_and_charges_quota() {

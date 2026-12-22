@@ -18,6 +18,7 @@ pub struct Sender {
     url: Url,
     token: String,
     flush_interval: Duration,
+    quarantine_after: Duration,
     shutdown: CancellationToken,
     pending: Option<Pending>,
 }
@@ -32,6 +33,7 @@ impl Sender {
             url: config.relay_url.clone(),
             token: config.relay_token.clone(),
             flush_interval: config.flush_interval,
+            quarantine_after: config.quarantine_after,
             shutdown,
             pending: None,
         }
@@ -102,7 +104,7 @@ impl Sender {
                 Ok(response) => {
                     self.buffer.telemetry.failed();
                     let status = response.status();
-                    if rejected.record(status.as_u16()) {
+                    if rejected.record(status.as_u16(), self.quarantine_after) {
                         match self.buffer.quarantine(pending.body.clone()).await {
                             Ok(path) => {
                                 error!(file = %path.display(), %status, "batch quarantined after repeated rejection");
@@ -119,7 +121,7 @@ impl Sender {
                     }
                 }
                 Err(e) => {
-                    rejected.record(0);
+                    rejected = Default::default();
                     self.buffer.telemetry.failed();
                     warn!(error = %e, "relay unavailable; exact bytes retained");
                     false

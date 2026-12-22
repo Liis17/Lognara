@@ -42,6 +42,8 @@ pub struct Config {
     pub relay_token: String,
     /// Как часто отправлять heartbeat в relay; не больше 30 секунд.
     pub heartbeat_interval: Duration,
+    /// Сколько должны длиться отказы 400/413/422 до карантина; из окружения не задаётся.
+    pub quarantine_after: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -167,6 +169,7 @@ impl Config {
             relay_url: parse(&get, "LOGNARA_RELAY_URL", DEFAULT_RELAY_URL, "a URL")?,
             relay_token,
             heartbeat_interval: heartbeat_interval(&get)?,
+            quarantine_after: Duration::from_secs(300),
         };
         config.validate()?;
         Ok(config)

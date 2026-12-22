@@ -41,6 +41,8 @@ pub struct Config {
     pub max_ingest_concurrency: usize,
     /// Как часто отправлять heartbeat в core; не больше 30 секунд.
     pub heartbeat_interval: Duration,
+    /// Сколько должны длиться отказы 400/413/422 до карантина; из окружения не задаётся.
+    pub quarantine_after: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -172,6 +174,7 @@ impl Config {
             )?,
             max_ingest_concurrency: positive(&get, "LOGNARA_RELAY_MAX_INGEST_CONCURRENCY", 1usize)?,
             heartbeat_interval: heartbeat_interval(&get)?,
+            quarantine_after: Duration::from_secs(300),
         };
         config.validate_memory()?;
         Ok(config)

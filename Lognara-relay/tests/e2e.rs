@@ -233,6 +233,7 @@ fn config(core: &FakeCore, spool_dir: &Path) -> Config {
         max_buffer_bytes: 256 << 20,
         max_ingest_concurrency: 1,
         heartbeat_interval: Duration::from_millis(100),
+        quarantine_after: Duration::from_secs(300),
     }
 }
 
@@ -572,6 +573,7 @@ async fn quarantine_preserves_exact_core_body_and_unblocks_sender() {
     let spool = tempfile::tempdir().unwrap();
     let mut cfg = config(&core, spool.path());
     cfg.batch_size = 1;
+    cfg.quarantine_after = Duration::ZERO;
     let relay = start_relay(cfg).await;
     assert_eq!(
         send(&relay, &agent_batch("api", &["bad"])).await,
