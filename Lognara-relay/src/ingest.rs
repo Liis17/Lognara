@@ -109,9 +109,6 @@ async fn ingest(
     if !state.resources.ready() {
         return Err(IngestError::Unavailable);
     }
-    if !state.spool.available() {
-        return Err(IngestError::BufferFull);
-    }
     let permit = state
         .resources
         .slots
@@ -157,6 +154,21 @@ fn accept(
     resources: &Resources,
     agent: Hash,
 ) -> Result<u64, IngestError> {
+    let key: Hash = Sha256::new()
+        .chain_update(agent)
+        .chain_update(body)
+        .finalize()
+        .into();
+    // Только blocking worker. Одновременный повтор ждёт результата durable commit.
+    let mut recent = resources.recent[key[0] as usize % resources.recent.len()]
+        .lock()
+        .unwrap();
+    if recent.contains(&key) {
+        return Ok(0);
+    }
+    if !spool.available() {
+        return Err(IngestError::BufferFull);
+    }
     let mut budget = crate::model_budget::ModelBudget::new(resources.model_limit);
     let batch = agent_wire::decode_with_budget(body, MAX_DECODED, &mut budget)?;
     if batch.records.is_empty() {
@@ -233,6 +245,10 @@ fn accept(
             IngestError::Unavailable
         }
     })?;
+    if recent.len() == recent.capacity() {
+        recent.pop_front();
+    }
+    recent.push_back(key);
     Ok(accepted)
 }
 
@@ -434,6 +450,36 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(spool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_commit_once_per_agent_and_only_after_success() {
+        let (_dir, spool, resources) = setup().await;
+        let batch = fixture();
+        let count = batch.records.len() as u64;
+        let body = encoded(&batch);
+        spool.set_max_events(0);
+        assert!(matches!(
+            accept(&spool, &body, &resources, AGENT),
+            Err(IngestError::BufferFull)
+        ));
+        spool.set_max_events(count as usize);
+        let gate = std::sync::Barrier::new(2);
+        let submit = || {
+            gate.wait();
+            accept(&spool, &body, &resources, AGENT).unwrap()
+        };
+        let mut results = std::thread::scope(|scope| {
+            let other = scope.spawn(submit);
+            [submit(), other.join().unwrap()]
+        });
+        results.sort();
+        assert_eq!(results, [0, count]);
+        assert_eq!(spool.events(), count);
+        assert_eq!(accept(&spool, &body, &resources, AGENT).unwrap(), 0);
+        spool.set_max_events(2 * count as usize);
+        assert_eq!(accept(&spool, &body, &resources, [8; 32]).unwrap(), count);
+        assert_eq!(spool.events(), count * 2);
     }
 
     #[tokio::test]
