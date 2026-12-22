@@ -1,6 +1,6 @@
 //! Суточные агрегаты точек метрик в фоне: почасовые и 12-часовые Parquet. Сырые точки остаются источником истины.
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, atomic::Ordering},
@@ -130,20 +130,51 @@ fn directory(resolution: u32) -> &'static str {
     if resolution == HOURLY { "1h" } else { "12h" }
 }
 
-/// Сутки UTC, которые пересекает хотя бы один файл серий, по его диапазону времени точек.
-fn candidate_days(files: &[Arc<SeriesFile>]) -> Result<BTreeSet<Date>> {
+/// Однодневным файлам достаточно метаданных. Для остальных читаем только время
+/// точек, один раз на неизменяемый файл, даже при ночной перестройке.
+fn candidate_days(
+    files: &[Arc<SeriesFile>],
+    cache: &mut HashMap<String, BTreeSet<Date>>,
+) -> Result<BTreeSet<Date>> {
+    use datafusion::arrow::array::TimestampNanosecondArray;
+    use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+
+    let date = |ts: i64| OffsetDateTime::from_unix_timestamp_nanos(ts as i128).map(|dt| dt.date());
     let mut days = BTreeSet::new();
+    let mut current = HashMap::new();
     for file in files {
-        let last =
-            OffsetDateTime::from_unix_timestamp_nanos(file.meta.max_timestamp as i128)?.date();
-        let mut day =
-            OffsetDateTime::from_unix_timestamp_nanos(file.meta.min_timestamp as i128)?.date();
-        while day <= last {
-            days.insert(day);
-            let Some(next) = day.next_day() else { break };
-            day = next;
+        let first = date(file.meta.min_timestamp)?;
+        if first == date(file.meta.max_timestamp)? {
+            days.insert(first);
+            continue;
         }
+        let id = &file.meta.id;
+        let dates = if let Some(dates) = cache.remove(id) {
+            dates
+        } else {
+            let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&file.path)?)?;
+            let mask = ProjectionMask::roots(
+                builder.parquet_schema(),
+                [builder.schema().index_of("timestamp")?],
+            );
+            let mut dates = BTreeSet::new();
+            for batch in builder.with_projection(mask).build()? {
+                let batch = batch?;
+                let timestamps = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .context("invalid series timestamp")?;
+                for &ts in timestamps.values() {
+                    dates.insert(date(ts)?);
+                }
+            }
+            dates
+        };
+        days.extend(&dates);
+        current.insert(id.clone(), dates);
     }
+    *cache = current;
     Ok(days)
 }
 
@@ -294,6 +325,7 @@ pub(crate) fn spawn(core: Arc<Core>) -> std::io::Result<JoinHandle<()>> {
                     retired: vec![],
                     forced: BTreeSet::new(),
                     nightly: None,
+                    days: HashMap::new(),
                 }
                 .run(),
                 Err(error) => {
@@ -320,6 +352,7 @@ struct Worker {
     forced: BTreeSet<String>,
     /// Последняя дата UTC ночной проверки; только в памяти.
     nightly: Option<Date>,
+    days: HashMap<String, BTreeSet<Date>>,
 }
 
 impl Worker {
@@ -356,19 +389,8 @@ impl Worker {
         self.schedule_nightly();
         let snapshot = self.core.snapshot();
         let now = now_nanos() as i128;
-        let days = candidate_days(&snapshot.series_files)?;
-        // Сутки без файлов точек остаются только после срока хранения метрик: агрегат снимается.
-        let keys: HashSet<String> = days.iter().map(|day| key(*day)).collect();
-        let orphan = self
-            .files
-            .iter()
-            .find(|file| !keys.contains(&file.meta.day))
-            .map(|file| file.meta.day.clone());
-        if let Some(orphan) = orphan {
-            self.replace(&orphan, None)?;
-            return Ok(Step::Built);
-        }
-        for day in days {
+        let days = candidate_days(&snapshot.series_files, &mut self.days)?;
+        for &day in days.iter().rev() {
             let key = key(day);
             let force = self.forced.contains(&key);
             let digest = fingerprint(&snapshot.series_files, window(day));
@@ -394,6 +416,17 @@ impl Worker {
                 self.forced.remove(&key);
                 return Ok(Step::Built);
             }
+        }
+        // Удаляем также старые пустые агрегаты, не задерживая свежие сутки.
+        let keys: HashSet<String> = days.iter().map(|day| key(*day)).collect();
+        let orphan = self
+            .files
+            .iter()
+            .find(|file| !keys.contains(&file.meta.day))
+            .map(|file| file.meta.day.clone());
+        if let Some(orphan) = orphan {
+            self.replace(&orphan, None)?;
+            return Ok(Step::Built);
         }
         Ok(Step::Idle)
     }
@@ -574,4 +607,33 @@ impl Worker {
         self.retired = waiting;
         Ok(())
     }
+}
+
+#[test]
+fn reliability_sparse_days_ignore_empty_intervals() {
+    use datafusion::arrow::array::TimestampNanosecondArray;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse.parquet");
+    let times = [0, 20_000 * DAY_NANOS as i64, i64::MAX];
+    let batch = RecordBatch::try_from_iter([(
+        "timestamp",
+        Arc::new(TimestampNanosecondArray::from(times.to_vec()))
+            as datafusion::arrow::array::ArrayRef,
+    )])
+    .unwrap();
+    crate::columns::write_parquet_with(&path, batch.schema(), &[batch], "unused").unwrap();
+    let file = Arc::new(SeriesFile {
+        path,
+        meta: crate::series::SeriesFileMeta {
+            version: 1,
+            id: "sparse".into(),
+            path: "sparse.parquet".into(),
+            rows: 3,
+            min_timestamp: 0,
+            max_timestamp: i64::MAX,
+            closed_at: 0,
+        },
+    });
+    let days = candidate_days(&[file], &mut HashMap::new()).unwrap();
+    assert_eq!(days.len(), 3);
 }

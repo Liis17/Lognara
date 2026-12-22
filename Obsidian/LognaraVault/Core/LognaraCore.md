@@ -239,7 +239,7 @@ Endpoint использует отдельный одновременный сл
 | `rollup::window(day: Date): (i64, i64)` | Окно суток для чтения файлов серий, границы зажаты в диапазон i64. |
 | `rollup::key(day: Date): String` | Ключ суток `YYYY-MM-DD`. |
 | `rollup::directory(resolution: u32): &'static str` | Каталог разрешения: `1h` или `12h`. |
-| `rollup::candidate_days(files: &[Arc<SeriesFile>]): Result<BTreeSet<Date>>` | Сутки UTC, которые пересекает хотя бы один файл точек. |
+| `rollup::candidate_days` | Только сутки UTC с точками. Для многодневных файлов читает колонку timestamp и кеширует даты по ID до замены файла. Сначала строятся самые свежие подходящие сутки, будущие ждут своего срока. Очистка лишних агрегатов выполняется после сборки. |
 | `rollup::fingerprint(files: &[Arc<SeriesFile>], window: (i64, i64)): String` | SHA-256 отсортированного списка `id:rows` файлов, пересекающих окно. |
 | `rollup::open_points(snapshot: &Snapshot, day_start: i128): bool` | Есть ли в открытом сегменте точки суток. |
 | `rollup::build(core: &Core, snapshot: &Snapshot, day: Date, resolution: u32): Result<Vec<RecordBatch>>` | Агрегирует файлы точек суток с дедупликацией; открытый сегмент не входит. |

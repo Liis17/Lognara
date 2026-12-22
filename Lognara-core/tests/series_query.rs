@@ -1645,8 +1645,9 @@ async fn stale_rollup_is_not_used_until_its_day_is_rebuilt() {
     let mut cfg = config(dir.path(), 1000);
     cfg.series_rollup_pause = Duration::from_secs(3600);
     let core = Core::open(cfg).unwrap();
-    wait(|| rollup_id(&core, old, HALF_DAY).is_some_and(|id| id != old_id));
-    assert_eq!(rollup_id(&core, new, HOURLY), Some(new_id));
+    // Первыми перестраиваются свежие сутки. Старые ещё читаются по сырым точкам.
+    wait(|| rollup_id(&core, new, HOURLY).is_some_and(|id| id != new_id));
+    assert_eq!(rollup_id(&core, old, HALF_DAY), Some(old_id));
     let router = api::router(core.clone());
     // Устаревшие сутки читаются сырыми точками, поэтому видна и поздняя точка.
     let (nf, nt) = (stamp(new, 0), stamp(new, 86_400));
