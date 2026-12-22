@@ -73,6 +73,7 @@ fun AppNavigation(viewModel: AppViewModel) {
     val pairing by viewModel.pairing.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
+    val cacheUsage by viewModel.cacheUsage.collectAsStateWithLifecycle()
     val appUpdate by viewModel.appUpdate.collectAsStateWithLifecycle()
     val showUpdatePrompt by viewModel.showUpdatePrompt.collectAsStateWithLifecycle()
     val notice by viewModel.loginNotice.collectAsStateWithLifecycle()
@@ -281,8 +282,12 @@ fun AppNavigation(viewModel: AppViewModel) {
             }
         }
         composable(APP_SETTINGS) {
+            LaunchedEffect(Unit) { viewModel.refreshCacheUsage() }
             AppSettingsScreen(
                 settings = appSettings,
+                cacheUsage = cacheUsage,
+                onCacheLimitsChanged = viewModel::setCacheLimits,
+                onClearCache = viewModel::clearCache,
                 update = appUpdate,
                 onBack = { navController.popBackStack() },
                 onAutoCheckChanged = viewModel::setAutoCheck,

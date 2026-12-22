@@ -18,12 +18,17 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +41,8 @@ import androidx.compose.ui.unit.sp
 import com.lognara.client.BuildConfig
 import com.lognara.client.R
 import com.lognara.client.data.AppSettings
+import com.lognara.client.data.CacheLimits
+import com.lognara.client.data.CacheUsage
 import com.lognara.client.data.UpdateChannel
 import com.lognara.client.ui.AppUpdateUiState
 import com.lognara.client.ui.UpdatePhase
@@ -47,15 +54,20 @@ import com.lognara.client.ui.components.SectionLabel
 import com.lognara.client.ui.components.SegmentedSelector
 import com.lognara.client.ui.components.StatusPill
 import com.lognara.client.ui.components.monoStyle
+import com.lognara.client.ui.screens.data.formatDataNumber
 import com.lognara.client.ui.theme.LognaraPalette
 import com.lognara.client.ui.theme.LognaraSemanticColors
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Composable
 fun AppSettingsScreen(
     settings: AppSettings,
+    cacheUsage: CacheUsage?,
+    onCacheLimitsChanged: (CacheLimits) -> Unit,
+    onClearCache: () -> Unit,
     update: AppUpdateUiState,
     onBack: () -> Unit,
     onAutoCheckChanged: (Boolean) -> Unit,
@@ -216,6 +228,8 @@ fun AppSettingsScreen(
                 }
             }
 
+            SavedDataSection(settings.cacheLimits, cacheUsage, onCacheLimitsChanged, onClearCache)
+
             TextButton(
                 onClick = {
                     try {
@@ -229,6 +243,89 @@ fun AppSettingsScreen(
                 Text(stringResource(R.string.app_all_releases), color = LognaraPalette.Accent)
             }
         }
+    }
+}
+
+private const val MEBIBYTE = 1024L * 1024
+private const val DAY_MILLIS = 24 * 60 * 60 * 1000L
+private val cacheSizeOptions = listOf(8, 32, 64, 128).map { it * MEBIBYTE }
+private val cacheAgeOptions = listOf(DAY_MILLIS, 7 * DAY_MILLIS, 30 * DAY_MILLIS, null)
+
+@Composable
+private fun SavedDataSection(
+    limits: CacheLimits,
+    usage: CacheUsage?,
+    onLimitsChanged: (CacheLimits) -> Unit,
+    onClear: () -> Unit,
+) {
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel(stringResource(R.string.saved_data_section), Modifier.padding(horizontal = 4.dp))
+        LognaraCard(
+            contentPadding = PaddingValues(16.dp),
+            shape = RoundedCornerShape(14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (usage == null) {
+                        stringResource(R.string.saved_data_size_loading)
+                    } else {
+                        stringResource(
+                            R.string.saved_data_size,
+                            formatDataNumber(usage.bytes.toDouble() / MEBIBYTE, Locale.forLanguageTag("ru")),
+                            usage.entries,
+                        )
+                    },
+                    fontSize = 14.sp,
+                    color = LognaraPalette.Text,
+                )
+                Text(stringResource(R.string.saved_data_description), fontSize = 12.sp, color = LognaraPalette.TextMuted)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.saved_data_limit), fontSize = 13.sp, color = LognaraPalette.TextSecondary)
+                SegmentedSelector(
+                    options = cacheSizeOptions,
+                    selected = limits.maxBytes,
+                    label = { bytes -> stringResource(R.string.saved_data_mebibytes, bytes / MEBIBYTE) },
+                    onSelect = { onLimitsChanged(limits.copy(maxBytes = it)) },
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.saved_data_age), fontSize = 13.sp, color = LognaraPalette.TextSecondary)
+                SegmentedSelector(
+                    options = cacheAgeOptions,
+                    selected = limits.maxAgeMillis,
+                    label = { age ->
+                        if (age == null) stringResource(R.string.saved_data_age_unlimited)
+                        else stringResource(R.string.saved_data_days, age / DAY_MILLIS)
+                    },
+                    onSelect = { onLimitsChanged(limits.copy(maxAgeMillis = it)) },
+                )
+            }
+            PillButton(
+                text = stringResource(R.string.saved_data_clear),
+                onClick = { confirmClear = true },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = usage != null && usage.entries > 0,
+            )
+        }
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text(stringResource(R.string.saved_data_clear_title)) },
+            text = { Text(stringResource(R.string.saved_data_clear_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    onClear()
+                }) { Text(stringResource(R.string.saved_data_clear)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
     }
 }
 

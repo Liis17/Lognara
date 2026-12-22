@@ -1,0 +1,14 @@
+<resources>
+    <string name="saved_data_section">Сохранённые данные</string>
+    <string name="saved_data_size">Занято %1$s МиБ, ответов: %2$d</string>
+    <string name="saved_data_size_loading">Подсчитываем размер…</string>
+    <string name="saved_data_description">Зашифрованные ответы Dock для просмотра без связи. Хранится не больше 128 последних.</string>
+    <string name="saved_data_limit">Лимит объёма</string>
+    <string name="saved_data_mebibytes">%1$d МиБ</string>
+    <string name="saved_data_age">Срок хранения</string>
+    <string name="saved_data_days">%1$d дн.</string>
+    <string name="saved_data_age_unlimited">Без срока</string>
+    <string name="saved_data_clear">Очистить</string>
+    <string name="saved_data_clear_title">Очистить сохранённые данные?</string>
+    <string name="saved_data_clear_message">Без связи с Dock ранее загруженные экраны станут недоступны. Устройство останется подключённым.</string>
+</resources>

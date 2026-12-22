@@ -9,6 +9,8 @@ import com.lognara.client.R
 import com.lognara.client.data.ApiException
 import com.lognara.client.data.AppSettings
 import com.lognara.client.data.AvailableUpdate
+import com.lognara.client.data.CacheLimits
+import com.lognara.client.data.CacheUsage
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.InstallerEvent
 import com.lognara.client.data.LogEvent
@@ -114,6 +116,9 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     )
     val appSettings = _appSettings.asStateFlow()
 
+    private val _cacheUsage = MutableStateFlow<CacheUsage?>(null)
+    val cacheUsage = _cacheUsage.asStateFlow()
+
     private val _appUpdate = MutableStateFlow(AppUpdateUiState())
     val appUpdate = _appUpdate.asStateFlow()
 
@@ -198,6 +203,29 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     fun setAutoCheck(enabled: Boolean) {
         _appSettings.update { it.copy(autoCheck = enabled) }
         viewModelScope.launch { container.appSettingsStore.setAutoCheck(enabled) }
+    }
+
+    fun refreshCacheUsage() {
+        viewModelScope.launch { _cacheUsage.value = container.responseCache.usage() }
+    }
+
+    fun setCacheLimits(limits: CacheLimits) {
+        viewModelScope.launch {
+            try {
+                container.appSettingsStore.setCacheLimits(limits)
+            } catch (_: IOException) {
+                return@launch
+            }
+            container.responseCache.trim()
+            _cacheUsage.value = container.responseCache.usage()
+        }
+    }
+
+    fun clearCache() {
+        viewModelScope.launch {
+            container.responseCache.clear()
+            _cacheUsage.value = container.responseCache.usage()
+        }
     }
 
     fun setUpdateChannel(channel: UpdateChannel) {
