@@ -66,8 +66,11 @@ import com.lognara.client.ui.components.SegmentedSelector
 import com.lognara.client.ui.components.SectionLabel
 import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
 import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
 import com.lognara.client.ui.screens.data.failed
+import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.loadErrorText
 import com.lognara.client.ui.screens.data.loaded
 import com.lognara.client.ui.screens.data.localTimestamp
@@ -441,6 +444,7 @@ fun TraceDetailScreen(
         TraceDetailViewModel(api, session, traceId, from, to)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.awaitsDock, state.isLoading, viewModel::retry)
 
     Column(
         Modifier.fillMaxSize()

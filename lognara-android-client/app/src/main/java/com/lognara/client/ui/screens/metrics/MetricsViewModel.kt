@@ -28,6 +28,7 @@ import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -90,6 +91,10 @@ class MetricsViewModel(private val api: LognaraApi, private val session: DeviceS
     private val _state = MutableStateFlow(MetricsUiState())
     val state = _state.asStateFlow()
 
+    /** Метка держится до успешной загрузки, чтобы повторы не начинали отсчёт задержки заново. */
+    private val _previewsAwaitingDock = MutableStateFlow<Set<String>>(emptySet())
+    val previewsAwaitingDock = _previewsAwaitingDock.asStateFlow()
+
     private val previewSemaphore = Semaphore(2)
     private var overviewJob: Job? = null
     private var catalogJob: Job? = null
@@ -111,6 +116,10 @@ class MetricsViewModel(private val api: LognaraApi, private val session: DeviceS
         } else {
             loadCatalog(source, sameSource)
         }
+    }
+
+    fun setPreviewAwaitingDock(metric: String, awaiting: Boolean) {
+        _previewsAwaitingDock.update { if (awaiting) it + metric else it - metric }
     }
 
     fun reload() {

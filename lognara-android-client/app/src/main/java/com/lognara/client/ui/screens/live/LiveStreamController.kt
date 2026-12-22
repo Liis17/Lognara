@@ -8,11 +8,14 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 
 enum class LiveStatus { Disconnected, Connecting, Connected, Reconnecting, CoreError }
 
@@ -26,10 +29,13 @@ class LiveStreamController(
 ) {
     private var task: Job? = null
     private val generation = AtomicLong()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var currentStream: CompletableDeferred<Int?>? = null
 
     fun start() {
         if (task?.isActive == true) return
         val subscription = generation.incrementAndGet()
+        wake.tryReceive()
         task = scope.launch { reconnectLoop(subscription) }
     }
 
@@ -40,6 +46,23 @@ class LiveStreamController(
         onStatus(LiveStatus.Disconnected)
     }
 
+    /** Сменилась сеть: прежний сокет мёртв, а ждать окончания backoff незачем. */
+    fun reconnectNow() {
+        if (task?.isActive != true) return
+        wake.trySend(Unit)
+        currentStream?.complete(null)
+    }
+
+    private suspend fun waitForRetry(milliseconds: Long): Boolean = coroutineScope {
+        val timer = launch { waitBeforeRetry(milliseconds) }
+        val woken = select {
+            timer.onJoin { false }
+            wake.onReceive { true }
+        }
+        timer.cancel()
+        woken
+    }
+
     private suspend fun reconnectLoop(subscription: Long) {
         var backoffMs = 1_000L
         try {
@@ -47,6 +70,7 @@ class LiveStreamController(
                 currentCoroutineContext().ensureActive()
                 onStatus(LiveStatus.Connecting)
                 val ended = CompletableDeferred<Int?>()
+                currentStream = ended
                 val retryDelay = AtomicLong(backoffMs)
                 var openedConnection: LiveConnection? = null
                 val endCode = try {
@@ -88,8 +112,7 @@ class LiveStreamController(
                 if (!currentCoroutineContext().isActive) break
                 backoffMs = retryDelay.get()
                 onStatus(LiveStatus.Reconnecting)
-                waitBeforeRetry(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                backoffMs = if (waitForRetry(backoffMs)) 1_000L else (backoffMs * 2).coerceAtMost(30_000L)
             }
         } finally {
             if (generation.get() == subscription) onStatus(LiveStatus.Disconnected)

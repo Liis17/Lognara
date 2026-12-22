@@ -7,6 +7,7 @@ import com.lognara.client.data.LogEvent
 import com.lognara.client.data.LogLevel
 import com.lognara.client.data.LognaraApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -39,9 +40,18 @@ class LiveViewModel(private val api: LognaraApi, private val session: DeviceSess
         },
     )
 
-    fun start() = controller.start()
+    private var networkJob: Job? = null
 
-    fun stop() = controller.stop()
+    fun start() {
+        controller.start()
+        if (networkJob?.isActive == true || api.isLoopback(session)) return
+        networkJob = viewModelScope.launch { api.networkChanges.collect { controller.reconnectNow() } }
+    }
+
+    fun stop() {
+        networkJob?.cancel()
+        controller.stop()
+    }
 
     fun retry() {
         controller.stop()

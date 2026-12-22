@@ -79,4 +79,40 @@ class LiveStreamControllerTest {
 
         assertEquals(1, connections)
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun networkChangeSkipsBackoffAndReplacesOpenStream() = runTest {
+        val listeners = mutableListOf<LiveStreamListener>()
+        val controller = LiveStreamController(
+            scope = this,
+            openStream = { listener ->
+                listeners += listener
+                LiveConnection { }
+            },
+            checkSession = { },
+            onStatus = { },
+            onEvent = { _, _ -> },
+        )
+        controller.reconnectNow()
+        controller.start()
+        testScheduler.runCurrent()
+        listeners.last().onFailure(null)
+        testScheduler.runCurrent()
+        assertEquals("ожидание backoff", 1, listeners.size)
+
+        controller.reconnectNow()
+        testScheduler.runCurrent()
+        assertEquals(2, listeners.size)
+
+        listeners.last().onOpen()
+        controller.reconnectNow()
+        testScheduler.runCurrent()
+        assertEquals("открытый поток заменён один раз", 3, listeners.size)
+
+        testScheduler.advanceTimeBy(60_000)
+        testScheduler.runCurrent()
+        assertEquals(3, listeners.size)
+        controller.stop()
+    }
 }

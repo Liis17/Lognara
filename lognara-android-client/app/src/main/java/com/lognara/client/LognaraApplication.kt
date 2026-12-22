@@ -12,6 +12,7 @@ import com.lognara.client.data.GitHubReleaseUpdater
 import com.lognara.client.data.LognaraApi
 import com.lognara.client.data.UpdateChannel
 import com.lognara.client.data.clearUpdateCache
+import com.lognara.client.data.defaultNetworkChanges
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.flow.first
@@ -45,7 +46,8 @@ class AppContainer(application: Application) {
     private val connectivity = application.getSystemService(ConnectivityManager::class.java)
     val api = LognaraApi(
         responseCache = responseCache,
-        hasNetwork = { connectivity?.activeNetwork != null },
+        hasNetwork = { connectivity.activeNetwork != null },
+        networkChanges = defaultNetworkChanges(connectivity),
     )
     val updater = GitHubReleaseUpdater(application)
 

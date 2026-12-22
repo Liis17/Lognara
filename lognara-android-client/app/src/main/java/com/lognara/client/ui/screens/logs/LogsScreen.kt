@@ -79,8 +79,11 @@ import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.RangeSelector
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
 import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
 import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.loadErrorText
 import com.lognara.client.ui.screens.data.localTimestamp
 import com.lognara.client.ui.screens.data.periodLabel
@@ -107,6 +110,7 @@ fun LogsScreen(
     var service by rememberSaveable { mutableStateOf(state.service) }
     var serviceDialog by rememberSaveable { mutableStateOf(false) }
     var serviceDraft by rememberSaveable { mutableStateOf("") }
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::reload)
     val host = remember(session.serverUrl) {
         runCatching { URI(session.serverUrl).host }.getOrNull() ?: session.serverUrl
     }

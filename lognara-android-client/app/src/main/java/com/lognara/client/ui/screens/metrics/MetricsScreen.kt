@@ -94,7 +94,9 @@ import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.DataStateContent
 import com.lognara.client.ui.screens.data.RangeSelector
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
 import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
 import com.lognara.client.ui.screens.data.failed
 import com.lognara.client.ui.screens.data.formatDataNumber
 import com.lognara.client.ui.screens.data.hasSnapshotNotice
@@ -134,6 +136,14 @@ fun MetricsScreen(
     val selectedSource by viewModel.selectedSource.collectAsStateWithLifecycle()
     val catalog by viewModel.catalog.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val previewsAwaitDock by viewModel.previewsAwaitingDock.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(
+        api,
+        session,
+        awaitsDock = overview.awaitsDock || catalog.awaitsDock || previewsAwaitDock.isNotEmpty(),
+        loading = overview.isLoading || catalog.isLoading,
+        onRefresh = viewModel::reload,
+    )
     val catalogNotice = hasSnapshotNotice(catalog)
     val favoriteCount = (overview as? DataLoadState.Content<MetricsOverview>)?.value?.favorites?.size ?: 0
 
@@ -358,6 +368,7 @@ private fun FavoriteMetricCard(
         try {
             val result = viewModel.loadPreview(metric, range)
             preview = preview.loaded(result.value, listOf(result.snapshot))
+            if (!result.snapshot.fromCache) viewModel.setPreviewAwaitingDock(key, false)
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: ApiException.Unauthorized) {
@@ -367,6 +378,14 @@ private fun FavoriteMetricCard(
         }
     }
 
+    val awaitsDock = preview.awaitsDock
+    DisposableEffect(key, awaitsDock) {
+        if (awaitsDock) viewModel.setPreviewAwaitingDock(key, true)
+        onDispose { }
+    }
+    DisposableEffect(key) {
+        onDispose { viewModel.setPreviewAwaitingDock(key, false) }
+    }
     val chart = (preview as? DataLoadState.Content<SeriesReply>)?.value
     val values = chart?.series?.flatMap { it.values }?.filterNotNull()?.filter(Double::isFinite).orEmpty()
     val latest = chart?.series?.firstOrNull()?.values?.lastOrNull { it != null && it.isFinite() }
@@ -511,6 +530,13 @@ fun MetricDetailsScreen(
         MetricDetailsViewModel(api, session, key)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(
+        api,
+        session,
+        awaitsDock = state.metric.awaitsDock || state.chart.awaitsDock,
+        loading = state.metric.isLoading || (state.chart.isLoading && !state.metric.awaitsDock),
+        onRefresh = viewModel::retryMetric,
+    )
     val metricNotice = hasSnapshotNotice(state.metric)
     val chartNotice = hasSnapshotNotice(state.chart)
     var environmentMenu by remember { mutableStateOf(false) }

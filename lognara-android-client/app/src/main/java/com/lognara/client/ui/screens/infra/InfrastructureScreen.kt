@@ -56,8 +56,10 @@ import com.lognara.client.ui.components.UsageBar
 import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataStateContent
-import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
 import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
+import com.lognara.client.ui.screens.data.formatDataNumber
 import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.localTimestamp
 import com.lognara.client.ui.theme.LognaraPalette
@@ -75,6 +77,7 @@ fun InfrastructureScreen(api: LognaraApi, session: DeviceSession, onSettings: ()
         InfrastructureViewModel(api, session)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.awaitsDock, state.isLoading, viewModel::reload)
     val snapshot = when (val current = state) {
         is DataLoadState.Content -> localTimestamp(current.value.as_of)
         else -> null

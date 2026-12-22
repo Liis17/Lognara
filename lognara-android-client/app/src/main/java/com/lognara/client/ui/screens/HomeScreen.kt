@@ -29,6 +29,7 @@ import com.lognara.client.data.apiJson
 import com.lognara.client.ui.components.BottomNavItem
 import com.lognara.client.ui.components.LognaraBottomBar
 import com.lognara.client.ui.screens.data.DataRange
+import com.lognara.client.ui.screens.data.LocalDockUnreachable
 import com.lognara.client.ui.screens.data.timeWindow
 import com.lognara.client.ui.screens.infra.InfrastructureScreen
 import com.lognara.client.ui.screens.issues.IssuesScreen
@@ -53,8 +54,10 @@ fun HomeScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var openIssues by rememberSaveable { mutableStateOf<Long?>(null) }
 
-    // Бейдж «Проблемы»: число открытых проблем за 24 ч, обновляется после resolve/reopen.
-    LaunchedEffect(session.deviceId, issuesRefreshKey) {
+    // Бейдж «Проблемы»: число открытых проблем за 24 ч, обновляется после resolve/reopen и возврата Dock.
+    val dockUnreachable = LocalDockUnreachable.current
+    LaunchedEffect(session.deviceId, issuesRefreshKey, dockUnreachable) {
+        if (dockUnreachable) return@LaunchedEffect
         openIssues = try {
             val request = buildIssueSearchRequest(
                 timeWindow(DataRange.TwentyFourHours),

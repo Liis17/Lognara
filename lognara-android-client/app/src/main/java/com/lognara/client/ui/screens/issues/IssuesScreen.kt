@@ -86,7 +86,9 @@ import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.DataStateContent
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
 import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
 import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.localTimestamp
 import com.lognara.client.ui.screens.data.periodLabel
@@ -111,6 +113,7 @@ fun IssuesScreen(
         IssuesViewModel(api, session)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::reload)
     val content = (state.result as? DataLoadState.Content)?.value
     var sortName by rememberSaveable { mutableStateOf(IssueSort.FREQUENT.name) }
     val sort = IssueSort.entries.firstOrNull { it.name == sortName } ?: IssueSort.FREQUENT
@@ -444,6 +447,7 @@ fun IssueDetailsScreen(
         IssueDetailsViewModel(api, session, fingerprint, range, service)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::retry)
     var confirmAction by rememberSaveable { mutableStateOf<IssueAction?>(null) }
     val details = (state.result as? DataLoadState.Content)?.value
 
