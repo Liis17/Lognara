@@ -171,27 +171,7 @@ impl Buffer {
         self.config.max_record_bytes
     }
 
-    /// До чтения/разбора источника, в том же порядке, что и HTTP.
-    pub(crate) fn admit_source(&self) -> Result<SourceAdmission, Error> {
-        if !self.admitted() {
-            return Err(Error::Full);
-        }
-        let slot = self
-            .input
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Full)?;
-        let models = self
-            .models
-            .clone()
-            .try_acquire_many_owned(self.budget() - crate::ingest::MAX_BODY as u32)
-            .map_err(|_| Error::Full)?;
-        Ok(SourceAdmission {
-            _slot: slot,
-            _models: models,
-        })
-    }
-
+    /// До чтения/разбора источника, в том же порядке для HTTP, файлов и потоков.
     pub(crate) async fn wait_source(&self) -> Result<SourceAdmission, Error> {
         if !self.admitted() {
             return Err(Error::Full);
@@ -304,7 +284,9 @@ impl Buffer {
         partial: bool,
         permit: OwnedSemaphorePermit,
     ) -> Result<Option<Pending>, Error> {
-        let queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        // Несинхронизированный ACK остаётся ошибкой, пока fsync каталога не пройдёт.
+        queue.sync_removed()?;
         let body_limit = self.encoder.body_limit();
         if let Some(PendingBatch { body, entries }) = queue.pending(body_limit)? {
             if !entries.is_empty() {

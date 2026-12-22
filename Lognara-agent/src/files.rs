@@ -519,7 +519,11 @@ impl Files {
         let mut chunk = [0u8; 4096];
         let mut remaining = buffer.source_record_limit() + 4096;
         while remaining > 0 && !stop.is_cancelled() && !buffer.file_pressure() {
-            let Ok(_admission) = buffer.admit_source() else {
+            // Ждём в общей очереди, не теряя framer: иначе длинная запись при постоянном
+            // stdout читалась бы каждый раз сначала. Выполняется только в blocking worker.
+            let Ok(Ok(_admission)) = tokio::runtime::Handle::current().block_on(
+                tokio::time::timeout(crate::ingest::SLOT_WAIT, buffer.wait_source()),
+            ) else {
                 break;
             };
             let count = file.read(&mut chunk[..remaining.min(4096)])?;

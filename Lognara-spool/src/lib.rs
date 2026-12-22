@@ -202,7 +202,8 @@ impl Queue {
             sum.checked_add(entry.events)
                 .ok_or_else(|| invalid("spool count overflow"))
         })?;
-        if files.len() + quarantined > max_entries {
+        // Падение между публикацией в карантине и ACK оставляет одну копию сверх лимита.
+        if files.len() + quarantined > max_entries + 1 {
             return Err(Error::TooLarge);
         }
         let queue = Self {
@@ -335,6 +336,8 @@ impl Queue {
     }
 
     /// Сначала публикуем точные байты. До возврата Ok исходный префикс удалять нельзя.
+    /// Квота не проверяется: копия заменяет записи, которые удалит следующий ACK, а отказ
+    /// при полной очереди оставил бы её заблокированной навсегда. Новый приём квота ограничивает.
     pub fn quarantine(&mut self, body: &[u8]) -> Result<PathBuf, Error> {
         let entry = self.files.front().ok_or_else(|| invalid("empty spool"))?;
         let dir = self.dir.join("quarantine");
@@ -355,11 +358,6 @@ impl Queue {
                 }
             }
         } else {
-            if self.files.len() + self.quarantined >= self.max_entries
-                || body.len() as u64 > self.max_bytes.saturating_sub(self.bytes)
-            {
-                return Err(Error::Full);
-            }
             let tmp = dir.join("body.tmp");
             let mut file = File::create(&tmp)?;
             file.write_all(body)?;
@@ -393,7 +391,7 @@ impl Queue {
     }
 
     /// Синхронизирует последнее удаление и убирает опустевший каталог группы.
-    fn sync_removed(&mut self) -> io::Result<()> {
+    pub fn sync_removed(&mut self) -> io::Result<()> {
         let Some(entry) = &self.unsynced else {
             return Ok(());
         };
@@ -553,20 +551,24 @@ mod tests {
     #[test]
     fn quarantine_restart_before_ack_keeps_both_copies_and_charges_quota() {
         let dir = tempfile::tempdir().unwrap();
-        let mut q = Queue::open_limited(dir.path(), 9, 10, 2).unwrap();
+        // Очередь заполнена и по байтам, и по числу файлов: карантин всё равно её разгружает.
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 2).unwrap();
         q.append_group([Ok((b"first".to_vec(), 1))]).unwrap();
-        assert!(matches!(q.quarantine(b"large"), Err(Error::Full)));
+        assert!(!q.available());
         let path = q.quarantine(b"wire").unwrap();
         drop(q);
-        let mut q = Queue::open_limited(dir.path(), 9, 10, 2).unwrap();
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 1).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"wire");
         assert_eq!(q.quarantine(b"wire").unwrap(), path);
         assert!(!q.available());
         let entry = q.entries()[0].clone();
         assert_eq!(q.read(&entry, 5).unwrap(), b"first");
         q.ack(&[entry]).unwrap();
+        assert!(!q.available());
+        drop(q);
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 3).unwrap();
         assert!(matches!(
-            q.append_group([Ok((vec![0; 6], 1))]),
+            q.append_group([Ok((vec![0; 2], 1))]),
             Err(Error::Full)
         ));
         q.append_group([Ok((vec![0; 1], 1))]).unwrap();

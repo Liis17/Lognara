@@ -20,6 +20,8 @@ use crate::buffer::Buffer;
 use crate::wire::{self, Payload, Record};
 
 pub(crate) const MAX_BODY: usize = 2 << 20;
+/// Сколько HTTP, файлы и потоки ждут общий слот обработки.
+pub(crate) const SLOT_WAIT: Duration = Duration::from_secs(2);
 
 pub fn router(buffer: Arc<Buffer>) -> Router {
     Router::new()
@@ -70,21 +72,12 @@ async fn ingest(
         .await
         .map_err(|_| IngestError::Timeout)??;
     drop(body);
-    if !buffer.admitted() {
-        return Err(IngestError::Busy);
-    }
-    let slot = buffer
-        .input
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| IngestError::Busy)?;
-    let processing = buffer
-        .models
-        .clone()
-        .try_acquire_many_owned(buffer.budget() - MAX_BODY as u32)
+    let admission = tokio::time::timeout(SLOT_WAIT, buffer.wait_source())
+        .await
+        .map_err(|_| IngestError::Busy)?
         .map_err(|_| IngestError::Busy)?;
     tokio::task::spawn_blocking(move || {
-        let _reservation = (slot, http, models, processing);
+        let _reservation = (admission, http, models);
         let bytes = bytes;
         let payloads = parse_body_limited(
             content_type.as_deref(),
@@ -403,7 +396,7 @@ mod resource_tests {
             .acquire_many_owned(buffer.budget())
             .await
             .unwrap();
-        let source = buffer.admit_source().unwrap();
+        let source = buffer.wait_source().await.unwrap();
         drop((source, sender));
         let request = Request::new(axum::body::Body::new(Unreadable));
         assert_eq!(
@@ -423,5 +416,19 @@ mod resource_tests {
             assert_eq!(buffer.input.available_permits(), 1);
         }
         assert_eq!(buffer.len(), 1);
+        // Прочитанное тело ждёт кратковременно занятый слот, а не получает 503.
+        let source = buffer.wait_source().await.unwrap();
+        let request = Request::builder()
+            .header(CONTENT_TYPE, "text/plain")
+            .body(axum::body::Body::from("waits"))
+            .unwrap();
+        let mut waiting = Box::pin(ingest(State(buffer.clone()), request));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(source);
+        assert_eq!(waiting.await, Ok(StatusCode::ACCEPTED));
     }
 }
