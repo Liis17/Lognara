@@ -184,6 +184,29 @@ fun LiveScreen(api: LognaraApi, session: DeviceSession, onOpenEvent: (LogEvent, 
                 }
             }
 
+            if (state.restoringGap) {
+                Text(
+                    stringResource(R.string.live_gap_restoring),
+                    color = LognaraPalette.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            } else if (state.gapIncomplete) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.live_gap_incomplete),
+                        color = LognaraSemanticColors.statusWarn,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = viewModel::dismissGapNotice) { Text(stringResource(R.string.live_gap_dismiss)) }
+                }
+            }
+
             SearchField(
                 value = service,
                 onValueChange = { service = it; viewModel.setService(it) },
