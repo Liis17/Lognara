@@ -476,6 +476,9 @@ impl DiskCatalog {
                         .downcast_ref::<rusqlite::Error>()
                         .and_then(|e| e.sqlite_error_code())
                         == Some(rusqlite::ErrorCode::DiskFull)
+                        // Нехватка места на самом диске не повод терять записи: это повторится.
+                        && fs2::available_space(&config.data_dir).unwrap_or(0)
+                            >= config.pattern_catalog_bytes as u64
                         && !(known.is_empty() && issues.is_empty()) =>
                 {
                     query::check_deadline(deadline)?;

@@ -132,14 +132,11 @@ fn directory(resolution: u32) -> &'static str {
 
 /// Однодневным файлам достаточно метаданных. Для остальных читаем только время
 /// точек, один раз на неизменяемый файл, даже при ночной перестройке.
+/// Нечитаемый файл (`None` в кеше) пропускается до рестарта и не останавливает остальные сутки.
 fn candidate_days(
     files: &[Arc<SeriesFile>],
-    cache: &mut HashMap<String, BTreeSet<Date>>,
+    cache: &mut HashMap<String, Option<BTreeSet<Date>>>,
 ) -> Result<BTreeSet<Date>> {
-    use datafusion::arrow::array::TimestampNanosecondArray;
-    use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
-
-    let date = |ts: i64| OffsetDateTime::from_unix_timestamp_nanos(ts as i128).map(|dt| dt.date());
     let mut days = BTreeSet::new();
     let mut current = HashMap::new();
     for file in files {
@@ -152,30 +149,45 @@ fn candidate_days(
         let dates = if let Some(dates) = cache.remove(id) {
             dates
         } else {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&file.path)?)?;
-            let mask = ProjectionMask::roots(
-                builder.parquet_schema(),
-                [builder.schema().index_of("timestamp")?],
-            );
-            let mut dates = BTreeSet::new();
-            for batch in builder.with_projection(mask).build()? {
-                let batch = batch?;
-                let timestamps = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .context("invalid series timestamp")?;
-                for &ts in timestamps.values() {
-                    dates.insert(date(ts)?);
-                }
-            }
-            dates
+            file_days(&file.path)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, path = %file.path.display(), "series file skipped by rollups");
+                })
+                .ok()
         };
-        days.extend(&dates);
+        days.extend(dates.iter().flatten());
         current.insert(id.clone(), dates);
     }
     *cache = current;
     Ok(days)
+}
+
+fn date(ts: i64) -> Result<Date> {
+    Ok(OffsetDateTime::from_unix_timestamp_nanos(ts as i128)?.date())
+}
+
+fn file_days(path: &Path) -> Result<BTreeSet<Date>> {
+    use datafusion::arrow::array::TimestampNanosecondArray;
+    use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path)?)?;
+    let mask = ProjectionMask::roots(
+        builder.parquet_schema(),
+        [builder.schema().index_of("timestamp")?],
+    );
+    let mut dates = BTreeSet::new();
+    for batch in builder.with_projection(mask).build()? {
+        let batch = batch?;
+        let timestamps = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .context("invalid series timestamp")?;
+        for &ts in timestamps.values() {
+            dates.insert(date(ts)?);
+        }
+    }
+    Ok(dates)
 }
 
 /// Отпечаток суток: SHA-256 отсортированного списка "id:rows" файлов, пересекающих сутки.
@@ -352,7 +364,7 @@ struct Worker {
     forced: BTreeSet<String>,
     /// Последняя дата UTC ночной проверки; только в памяти.
     nightly: Option<Date>,
-    days: HashMap<String, BTreeSet<Date>>,
+    days: HashMap<String, Option<BTreeSet<Date>>>,
 }
 
 impl Worker {
@@ -416,6 +428,10 @@ impl Worker {
                 self.forced.remove(&key);
                 return Ok(Step::Built);
             }
+        }
+        // Сутки нечитаемого файла неизвестны: его агрегаты могут быть единственной копией.
+        if self.days.values().any(Option::is_none) {
+            return Ok(Step::Idle);
         }
         // Удаляем также старые пустые агрегаты, не задерживая свежие сутки.
         let keys: HashSet<String> = days.iter().map(|day| key(*day)).collect();
@@ -634,6 +650,14 @@ fn reliability_sparse_days_ignore_empty_intervals() {
             closed_at: 0,
         },
     });
-    let days = candidate_days(&[file], &mut HashMap::new()).unwrap();
+    let mut broken = SeriesFile {
+        path: dir.path().join("broken.parquet"),
+        meta: file.meta.clone(),
+    };
+    broken.meta.id = "broken".into();
+    fs::write(&broken.path, b"not parquet").unwrap();
+    let mut cache = HashMap::new();
+    let days = candidate_days(&[Arc::new(broken), file], &mut cache).unwrap();
     assert_eq!(days.len(), 3);
+    assert!(cache["broken"].is_none());
 }
