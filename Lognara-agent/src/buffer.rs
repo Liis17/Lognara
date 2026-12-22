@@ -53,6 +53,7 @@ pub struct Buffer {
     available: AtomicBool,
     ready: AtomicBool,
     changed: Notify,
+    pub(crate) http: Arc<Semaphore>,
     pub input: Arc<Semaphore>,
     pub models: Arc<Semaphore>,
     jobs: Arc<Semaphore>,
@@ -131,6 +132,7 @@ impl Buffer {
             available: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             changed: Notify::new(),
+            http: Arc::new(Semaphore::new(1)),
             input: Arc::new(Semaphore::new(1)),
             jobs: Arc::new(Semaphore::new(1)),
             telemetry: Telemetry::default(),
@@ -182,7 +184,7 @@ impl Buffer {
         let models = self
             .models
             .clone()
-            .try_acquire_many_owned(self.budget())
+            .try_acquire_many_owned(self.budget() - crate::ingest::MAX_BODY as u32)
             .map_err(|_| Error::Full)?;
         Ok(SourceAdmission {
             _slot: slot,
@@ -206,7 +208,7 @@ impl Buffer {
         let models = self
             .models
             .clone()
-            .acquire_many_owned(self.budget())
+            .acquire_many_owned(self.budget() - crate::ingest::MAX_BODY as u32)
             .await
             .map_err(|_| Error::Full)?;
         Ok(SourceAdmission {

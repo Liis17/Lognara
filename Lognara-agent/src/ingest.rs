@@ -19,7 +19,7 @@ use tracing::error;
 use crate::buffer::Buffer;
 use crate::wire::{self, Payload, Record};
 
-const MAX_BODY: usize = 2 << 20;
+pub(crate) const MAX_BODY: usize = 2 << 20;
 
 pub fn router(buffer: Arc<Buffer>) -> Router {
     Router::new()
@@ -34,15 +34,15 @@ async fn ingest(
     if !buffer.admitted() {
         return Err(IngestError::Busy);
     }
-    let slot = buffer
-        .input
+    let http = buffer
+        .http
         .clone()
         .try_acquire_owned()
         .map_err(|_| IngestError::Busy)?;
     let models = buffer
         .models
         .clone()
-        .try_acquire_many_owned(buffer.budget())
+        .try_acquire_many_owned(MAX_BODY as u32)
         .map_err(|_| IngestError::Busy)?;
     let received_at = wire::unix_nanos();
     let content_type = request
@@ -70,8 +70,21 @@ async fn ingest(
         .await
         .map_err(|_| IngestError::Timeout)??;
     drop(body);
+    if !buffer.admitted() {
+        return Err(IngestError::Busy);
+    }
+    let slot = buffer
+        .input
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| IngestError::Busy)?;
+    let processing = buffer
+        .models
+        .clone()
+        .try_acquire_many_owned(buffer.budget() - MAX_BODY as u32)
+        .map_err(|_| IngestError::Busy)?;
     tokio::task::spawn_blocking(move || {
-        let _reservation = (slot, models);
+        let _reservation = (slot, http, models, processing);
         let bytes = bytes;
         let payloads = parse_body_limited(
             content_type.as_deref(),
@@ -92,7 +105,6 @@ async fn ingest(
             Error::Full => IngestError::Busy,
             Error::TooLarge => IngestError::TooLarge,
             Error::Io(e) => {
-                buffer.set_ready(false);
                 error!(error = %e, "agent spool write failed; accepted data retained");
                 IngestError::Busy
             }
@@ -342,6 +354,17 @@ mod resource_tests {
             Err(IngestError::TooLarge)
         );
     }
+    struct Slow;
+    impl http_body::Body for Slow {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
     struct Unreadable;
     impl http_body::Body for Unreadable {
         type Data = axum::body::Bytes;
@@ -365,13 +388,29 @@ mod resource_tests {
         .unwrap();
         config.spool_dir = dir.path().into();
         let buffer = Buffer::open(config).await.unwrap();
-        let slot = buffer.input.clone().acquire_owned().await.unwrap();
+        let mut slow = Box::pin(ingest(
+            State(buffer.clone()),
+            Request::new(axum::body::Body::new(Slow)),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(slow.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let sender = buffer
+            .models
+            .clone()
+            .acquire_many_owned(buffer.budget())
+            .await
+            .unwrap();
+        let source = buffer.admit_source().unwrap();
+        drop((source, sender));
         let request = Request::new(axum::body::Body::new(Unreadable));
         assert_eq!(
             ingest(State(buffer.clone()), request).await,
             Err(IngestError::Busy)
         );
-        drop(slot);
+        drop(slow);
         for (length, expected) in [
             (MAX_BODY, Ok(StatusCode::ACCEPTED)),
             (MAX_BODY + 1, Err(IngestError::TooLarge)),
