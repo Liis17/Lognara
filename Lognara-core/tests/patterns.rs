@@ -748,3 +748,73 @@ async fn retention_frees_catalog_entries_of_deleted_events() {
     assert_eq!(count(), 2);
     core.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn reliability_catalog_recovers_and_evicts_oldest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.pattern_max_entries = 1;
+    let core = Core::open(cfg.clone()).unwrap();
+    processed(&core, 0).await;
+    let db = rusqlite::Connection::open(dir.path().join("patterns.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER transient BEFORE INSERT ON patterns BEGIN SELECT RAISE(FAIL,'temporary'); END;").unwrap();
+    core.journal
+        .accept(&batch(&[(LogLevel::Info, "payment alpha accepted", 2)]))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while core.patterns.checkpoint().is_some() {
+        assert!(Instant::now() < end);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    db.execute_batch("DROP TRIGGER transient").unwrap();
+    processed(&core, 1).await;
+    core.journal
+        .accept(&batch(&[(LogLevel::Info, "refund beta issued", 1)]))
+        .unwrap();
+    processed(&core, 2).await;
+    core.shutdown().unwrap();
+    drop(core);
+    let core = Core::open(cfg).unwrap();
+    processed(&core, 2).await;
+    let response = patterns::search(&core, request(100, Sort::Count, &[]))
+        .await
+        .unwrap();
+    assert!(!response.history_complete);
+    assert_eq!(response.history_from, None);
+    assert_eq!(response.new_patterns, None);
+    assert_eq!(response.patterns.len(), 1);
+    assert_eq!(response.patterns[0].template, "payment alpha accepted");
+    assert_eq!(response.patterns[0].is_new, None);
+    core.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn reliability_catalog_retries_when_sqlite_pages_fill_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.pattern_catalog_bytes = 1 << 20;
+    let core = Core::open(cfg).unwrap();
+    processed(&core, 0).await;
+    // Воспроизводим SQLITE_FULL на второй записи, не заполняя диск стенда.
+    let db = rusqlite::Connection::open(dir.path().join("patterns.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE padding(data BLOB);
+        CREATE TRIGGER fill BEFORE INSERT ON patterns WHEN EXISTS(SELECT 1 FROM patterns)
+        BEGIN INSERT INTO padding VALUES(zeroblob(1048576)); END;",
+    )
+    .unwrap();
+    core.journal
+        .accept(&batch(&[
+            (LogLevel::Info, "refund beta issued", 1),
+            (LogLevel::Info, "payment alpha accepted", 2),
+        ]))
+        .unwrap();
+    processed(&core, 2).await;
+    let response = patterns::search(&core, request(100, Sort::Count, &[]))
+        .await
+        .unwrap();
+    assert!(!response.history_complete);
+    assert_eq!(response.patterns.len(), 1);
+    assert_eq!(response.patterns[0].template, "payment alpha accepted");
+    core.shutdown().unwrap();
+}

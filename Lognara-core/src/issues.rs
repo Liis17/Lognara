@@ -381,6 +381,9 @@ pub async fn search(core: &Core, request: IssueRequest) -> Result<IssueResponse,
             let Some(id) = row_fingerprint(&row)? else {
                 return Ok(());
             };
+            if !state.complete && !state.issues.contains_key(&id) {
+                return Ok(());
+            }
             if !issues.contains_key(&id) {
                 bytes += 256;
             }

@@ -584,3 +584,30 @@ async fn recurrences_need_new_publication_and_time() {
     ));
     core.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn reliability_issues_survive_catalog_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.pattern_max_entries = 2;
+    let core = Core::open(cfg.clone()).unwrap();
+    core.journal
+        .accept(&batch(&[null_reference("s1", 1, 84)]))
+        .unwrap();
+    processed(&core, 1).await;
+    core.journal.accept(&batch(&[timeout(2)])).unwrap();
+    processed(&core, 2).await;
+    core.shutdown().unwrap();
+    drop(core);
+    let core = Core::open(cfg).unwrap();
+    processed(&core, 2).await;
+    let open = issues::search(&core, request(Status::Open, &[], &[]))
+        .await
+        .unwrap();
+    assert!(!open.history_complete);
+    assert_eq!(open.counts.new, None);
+    assert_eq!(open.issues.len(), 1);
+    assert_eq!(open.issues[0].is_new, None);
+    assert!(!open.issues[0].template.contains("Mapping failed"));
+    core.shutdown().unwrap();
+}

@@ -126,31 +126,41 @@ impl PatternCatalog {
         self.view().ok().map(|state| state.checkpoint)
     }
 
-    /// Граница слияния сегментов: обработанный sequence, без границы при отказе каталога,
-    /// None до первичного прохода.
+    /// Даже во время повтора нельзя сливать необработанные сегменты.
     pub(crate) fn compaction_limit(&self) -> Option<u64> {
         let state = self.state.read().unwrap();
-        if state.failed {
-            Some(u64::MAX)
-        } else {
-            state.ready.then_some(state.checkpoint)
-        }
+        state.ready.then_some(state.checkpoint)
     }
 
     pub(crate) fn start(core: Arc<Core>) -> Result<JoinHandle<()>> {
         Ok(thread::Builder::new()
             .name("lognara-patterns".into())
             .spawn(move || {
-                if let Err(error) = Self::run(&core) {
-                    tracing::error!(error = %format_args!("{error:#}"), "pattern catalog unavailable; ingestion and ordinary queries remain available");
-                    let mut state = (*core.patterns.state.read().unwrap().clone()).clone();
-                    state.failed = true;
-                    *core.patterns.state.write().unwrap() = Arc::new(state);
+                let mut delay = Duration::from_secs(1);
+                while !core.journal.stopping.load(Ordering::Acquire) {
+                    let Err(error) = Self::run(&core, &mut delay) else {
+                        break;
+                    };
+                    tracing::error!(%error, ?delay, "pattern catalog unavailable; retrying");
+                    {
+                        let mut state = core.patterns.state.write().unwrap();
+                        *state = Arc::new(State {
+                            failed: true,
+                            ready: state.ready,
+                            checkpoint: state.checkpoint,
+                            ..State::default()
+                        });
+                    }
+                    if core.journal.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::park_timeout(delay);
+                    delay = (delay * 2).min(Duration::from_secs(60));
                 }
             })?)
     }
 
-    fn run(core: &Core) -> Result<()> {
+    fn run(core: &Core, delay: &mut Duration) -> Result<()> {
         let mut catalog = DiskCatalog::open(
             &core.journal.config.data_dir.join("patterns.sqlite"),
             &core.journal.config,
@@ -173,18 +183,26 @@ impl PatternCatalog {
                     *core.patterns.state.write().unwrap() = Arc::new(state);
                 }
             }
-            let ready = core.patterns.state.read().unwrap().ready;
+            let ready = core.patterns.checkpoint().is_some();
             match next_chunk(&snapshot, catalog.state.checkpoint) {
                 Some(chunk) if !ready || chunk.watermark > catalog.state.checkpoint => {
                     // Один сегмент за проход: большая история не упирается в deadline запроса.
                     let deadline = Instant::now() + core.journal.config.query_timeout * 10;
                     match runtime.block_on(catalog.advance(core, &chunk, deadline)) {
                         Ok(state) => {
+                            *delay = Duration::from_secs(1);
                             *core.patterns.state.write().unwrap() = Arc::new(state);
                             continue;
                         }
                         // Остановка и deadline не фиксируют checkpoint и повторяются.
-                        Err(QueryError::Timeout | QueryError::Busy) => {}
+                        Err(QueryError::Timeout | QueryError::Busy) => {
+                            if core.journal.stopping.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            thread::park_timeout(*delay);
+                            *delay = (*delay * 2).min(Duration::from_secs(60));
+                            continue;
+                        }
                         Err(error) => return Err(anyhow::anyhow!(error)),
                     }
                 }
@@ -302,6 +320,7 @@ impl DiskCatalog {
         let mut known = (*next.known).clone();
         let mut issues = (*next.issues).clone();
         let (mut changed, mut changed_issues) = (BTreeSet::new(), BTreeSet::new());
+        let mut oldest = None;
         let mut rows = 0_u64;
         let mut stream = raw_frame(core, snapshot, None)
             .await?
@@ -335,10 +354,17 @@ impl DiskCatalog {
                 let message = string(&batch, "message", row)?;
                 let timestamp = column::<TimestampNanosecondArray>(&batch, "timestamp")?.value(row);
                 let identity = identify(environment, service, level.as_str(), message);
-                next.history_from = Some(
-                    next.history_from
-                        .map_or(timestamp, |old| old.min(timestamp)),
-                );
+                // После пропуска всей истории retention первый новый сегмент
+                // снова задаёт начало наблюдений. При вытеснении граница неизвестна.
+                if next.complete
+                    || next.history_from.is_some()
+                    || (oldest.is_none() && next.known.is_empty() && next.issues.is_empty())
+                {
+                    next.history_from = Some(
+                        next.history_from
+                            .map_or(timestamp, |old| old.min(timestamp)),
+                    );
+                }
                 let issue = if is_error(level) {
                     let exception = Exception::parse(string(&batch, "attributes", row)?);
                     fingerprint(environment, service, action, level, &identity, &exception)
@@ -349,6 +375,7 @@ impl DiskCatalog {
                     observe(
                         &mut issues,
                         &mut changed_issues,
+                        (&mut oldest, true),
                         &mut next.bytes,
                         timestamp,
                         issue.id.clone(),
@@ -372,6 +399,7 @@ impl DiskCatalog {
                     observe(
                         &mut known,
                         &mut changed,
+                        (&mut oldest, false),
                         &mut next.bytes,
                         timestamp,
                         identity.id.clone(),
@@ -388,13 +416,17 @@ impl DiskCatalog {
                         },
                     )?;
                 }
-                if known.len() + issues.len() > config.pattern_max_entries
+                while known.len() + issues.len() > config.pattern_max_entries
                     || next.bytes > config.pattern_catalog_bytes
                 {
-                    return Err(anyhow::anyhow!(
-                        "pattern catalog capacity exhausted: patterns={}, issues={}, entries_limit={}, estimated_bytes={}, bytes_limit={}",
-                        known.len(), issues.len(), config.pattern_max_entries, next.bytes, config.pattern_catalog_bytes
-                    ).into());
+                    evict(
+                        &mut next,
+                        &mut oldest,
+                        &mut known,
+                        &mut issues,
+                        &mut changed,
+                        &mut changed_issues,
+                    )?;
                 }
             }
         }
@@ -406,16 +438,61 @@ impl DiskCatalog {
         next.as_of = snapshot.published_at;
         next.ready = true;
         query::check_deadline(deadline)?;
-        let transaction = self.connection.transaction().map_err(anyhow::Error::from)?;
-        store(&transaction, "patterns", &changed, &known)?;
-        store(&transaction, "issues", &changed_issues, &issues)?;
-        transaction
-            .execute(
-                "UPDATE progress SET checkpoint=?1,as_of=?2,history_from=?3,complete=?4 WHERE singleton=1",
-                params![next.checkpoint, next.as_of, next.history_from, next.complete],
-            )
-            .map_err(anyhow::Error::from)?;
-        transaction.commit().map_err(anyhow::Error::from)?;
+        loop {
+            let mut persist = || -> anyhow::Result<()> {
+                let transaction = self.connection.transaction()?;
+                if oldest.is_some() {
+                    for id in self
+                        .state
+                        .known
+                        .keys()
+                        .filter(|id| !known.contains_key(*id))
+                    {
+                        transaction.execute("DELETE FROM patterns WHERE id=?1", [id])?;
+                    }
+                    for id in self
+                        .state
+                        .issues
+                        .keys()
+                        .filter(|id| !issues.contains_key(*id))
+                    {
+                        transaction.execute("DELETE FROM issues WHERE id=?1", [id])?;
+                    }
+                }
+                store(&transaction, "patterns", &changed, &known)?;
+                store(&transaction, "issues", &changed_issues, &issues)?;
+                transaction.execute(
+                    "UPDATE progress SET checkpoint=?1,as_of=?2,history_from=?3,complete=?4 WHERE singleton=1",
+                    params![next.checkpoint, next.as_of, next.history_from, next.complete],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            };
+            match persist() {
+                Ok(()) => break,
+                // Страницы SQLite могут заполниться раньше оценочного лимита.
+                Err(error)
+                    if error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DiskFull)
+                        && !(known.is_empty() && issues.is_empty()) =>
+                {
+                    query::check_deadline(deadline)?;
+                    for _ in 0..(known.len() + issues.len()).div_ceil(10) {
+                        evict(
+                            &mut next,
+                            &mut oldest,
+                            &mut known,
+                            &mut issues,
+                            &mut changed,
+                            &mut changed_issues,
+                        )?;
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         next.known = Arc::new(known);
         next.issues = Arc::new(issues);
         self.state = next.clone();
@@ -482,10 +559,48 @@ fn prune<T: Lifetime>(
     Ok(expired)
 }
 
+// Индекс создаётся только при переполнении. В нём одна запись на ID,
+// включая обновления last внутри того же сегмента.
+type Oldest = BTreeSet<(i64, bool, String)>;
+
+fn evict(
+    next: &mut State,
+    oldest: &mut Option<Oldest>,
+    known: &mut BTreeMap<String, Arc<Known>>,
+    issues: &mut BTreeMap<String, Arc<KnownIssue>>,
+    changed: &mut BTreeSet<String>,
+    changed_issues: &mut BTreeSet<String>,
+) -> Result<()> {
+    let index = oldest.get_or_insert_with(|| {
+        known
+            .iter()
+            .map(|(id, entry)| (entry.last, false, id.clone()))
+            .chain(
+                issues
+                    .iter()
+                    .map(|(id, entry)| (entry.last, true, id.clone())),
+            )
+            .collect()
+    });
+    let (_, issue, id) = index.pop_first().expect("non-empty catalog");
+    let size = if issue {
+        changed_issues.remove(&id);
+        serde_json::to_vec(&*issues.remove(&id).unwrap())?.len()
+    } else {
+        changed.remove(&id);
+        serde_json::to_vec(&*known.remove(&id).unwrap())?.len()
+    };
+    next.bytes = next.bytes.saturating_sub(size + id.len() + 256);
+    next.complete = false;
+    next.history_from = None;
+    Ok(())
+}
+
 /// Обновляет lifetime-границы или добавляет запись с учётом её размера.
 fn observe<T: Lifetime>(
     map: &mut BTreeMap<String, Arc<T>>,
     changed: &mut BTreeSet<String>,
+    (oldest, issue): (&mut Option<Oldest>, bool),
     bytes: &mut usize,
     timestamp: i64,
     id: String,
@@ -494,11 +609,26 @@ fn observe<T: Lifetime>(
     if let Some(entry) = map.get_mut(&id) {
         let (first, last) = Arc::make_mut(entry).span();
         if timestamp < *first || timestamp > *last {
-            *first = (*first).min(timestamp);
-            *last = (*last).max(timestamp);
+            if timestamp > *last
+                && let Some(index) = oldest
+            {
+                index.remove(&(*last, issue, id.clone()));
+                index.insert((timestamp, issue, id.clone()));
+            }
+            // JSON хранит границы десятичными числами. При смене разрядности
+            // размер должен совпасть с повторной загрузкой и последующим вытеснением.
+            let bound = if timestamp < *first { first } else { last };
+            let digits = |value: i64| {
+                value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + usize::from(value < 0)
+            };
+            *bytes = *bytes - digits(*bound) + digits(timestamp);
+            *bound = timestamp;
             changed.insert(id);
         }
         return Ok(());
+    }
+    if let Some(index) = oldest {
+        index.insert((timestamp, issue, id.clone()));
     }
     let entry = create();
     *bytes = bytes.saturating_add(
@@ -544,14 +674,13 @@ fn store<T: Serialize>(
     table: &str,
     changed: &BTreeSet<String>,
     entries: &BTreeMap<String, Arc<T>>,
-) -> Result<(), QueryError> {
+) -> Result<()> {
     for id in changed {
         transaction
             .execute(
                 &format!("INSERT INTO {table} VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata"),
-                params![id, serde_json::to_string(&*entries[id]).map_err(anyhow::Error::from)?],
-            )
-            .map_err(anyhow::Error::from)?;
+                params![id, serde_json::to_string(&*entries[id])?],
+            )?;
     }
     Ok(())
 }
