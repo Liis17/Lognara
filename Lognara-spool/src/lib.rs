@@ -45,7 +45,23 @@ pub struct PendingBatch {
     pub entries: Vec<Entry>,
 }
 
+/// Счётчик живёт только в пределах отправки одного тела.
+#[derive(Default)]
+pub struct Rejections(u8);
+
+impl Rejections {
+    pub fn record(&mut self, status: u16) -> bool {
+        self.0 = if matches!(status, 400 | 413 | 422) {
+            self.0.saturating_add(1)
+        } else {
+            0
+        };
+        self.0 >= 6
+    }
+}
+
 pub struct Queue {
+    quarantined: usize,
     dir: PathBuf,
     files: VecDeque<Entry>,
     bytes: u64,
@@ -91,10 +107,25 @@ impl Queue {
             sync_dir(ancestor)?;
         }
         let mut files = Vec::new();
+        let mut quarantined = 0;
+        let mut retained = 0u64;
         for item in fs::read_dir(&dir)? {
             let item = item?;
             let path = item.path();
-            if path.extension().is_some_and(|ext| ext == "tmp") {
+            if item.file_name() == "quarantine" {
+                for file in fs::read_dir(&path)? {
+                    let file = file?;
+                    if file.file_name() == "body.tmp" {
+                        fs::remove_file(file.path())?;
+                        continue;
+                    }
+                    quarantined += 1;
+                    retained = retained
+                        .checked_add(file.metadata()?.len())
+                        .ok_or(Error::TooLarge)?;
+                }
+                sync_dir(&path)?;
+            } else if path.extension().is_some_and(|ext| ext == "tmp") {
                 remove(&path)?;
             } else if let Some((seq, events)) = parse_part(&path) {
                 files.push(Entry {
@@ -156,7 +187,7 @@ impl Queue {
                 .map(|n| n.max(persisted))
                 .ok_or_else(|| invalid("spool sequence overflow"))
         })?;
-        let bytes = files.iter().try_fold(0u64, |sum, entry| {
+        let bytes = files.iter().try_fold(retained, |sum, entry| {
             sum.checked_add(entry.size)
                 .ok_or_else(|| invalid("spool size overflow"))
         })?;
@@ -164,7 +195,11 @@ impl Queue {
             sum.checked_add(entry.events)
                 .ok_or_else(|| invalid("spool count overflow"))
         })?;
+        if files.len() + quarantined > max_entries {
+            return Err(Error::TooLarge);
+        }
         let queue = Self {
+            quarantined,
             dir,
             files: files.into(),
             bytes,
@@ -197,7 +232,7 @@ impl Queue {
     pub fn available(&self) -> bool {
         self.bytes < self.max_bytes
             && self.events < self.max_events
-            && self.files.len() < self.max_entries
+            && self.files.len() + self.quarantined < self.max_entries
     }
 
     /// Все части публикуются одним rename; ошибка любой части отменяет всю группу.
@@ -228,7 +263,7 @@ impl Queue {
                 }
                 if bytes > self.max_bytes.saturating_sub(self.bytes)
                     || events > self.max_events.saturating_sub(self.events)
-                    || self.files.len() + entries.len() >= self.max_entries
+                    || self.files.len() + self.quarantined + entries.len() >= self.max_entries
                 {
                     return Err(Error::Full);
                 }
@@ -292,7 +327,45 @@ impl Queue {
         Ok(body)
     }
 
-    /// Вызывается только после downstream ACK. При ошибке удаления файл не пропускается;
+    /// Сначала публикуем точные байты. До возврата Ok исходный префикс удалять нельзя.
+    pub fn quarantine(&mut self, body: &[u8]) -> Result<PathBuf, Error> {
+        let entry = self.files.front().ok_or_else(|| invalid("empty spool"))?;
+        let dir = self.dir.join("quarantine");
+        let path = dir.join(format!("{}-{}.zst", entry.seq, entry.part));
+        fs::create_dir_all(&dir)?;
+        sync_dir(&self.dir)?;
+        if path.try_exists()? {
+            // После падения между публикацией и ACK проверяем копию без второго тела в RAM.
+            let mut file = File::open(&path)?;
+            let mut buf = [0; 8192];
+            if file.metadata()?.len() != body.len() as u64 {
+                return Err(invalid("quarantine size mismatch").into());
+            }
+            for chunk in body.chunks(buf.len()) {
+                file.read_exact(&mut buf[..chunk.len()])?;
+                if &buf[..chunk.len()] != chunk {
+                    return Err(invalid("quarantine body mismatch").into());
+                }
+            }
+        } else {
+            if self.files.len() + self.quarantined >= self.max_entries
+                || body.len() as u64 > self.max_bytes.saturating_sub(self.bytes)
+            {
+                return Err(Error::Full);
+            }
+            let tmp = dir.join("body.tmp");
+            let mut file = File::create(&tmp)?;
+            file.write_all(body)?;
+            file.sync_all()?;
+            fs::rename(tmp, &path)?;
+            self.quarantined += 1;
+            self.bytes += body.len() as u64;
+        }
+        sync_dir(&dir)?;
+        Ok(path)
+    }
+
+    /// После downstream ACK или durable-публикации в карантине. При ошибке удаления файл не пропускается;
     /// ошибка fsync возвращается, а повтор ACK или следующий ACK завершает синхронизацию.
     pub fn ack(&mut self, entries: &[Entry]) -> Result<(), Error> {
         for expected in entries {
@@ -455,6 +528,29 @@ fn parse_part(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_restart_before_ack_keeps_both_copies_and_charges_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = Queue::open_limited(dir.path(), 9, 10, 2).unwrap();
+        q.append_group([Ok((b"first".to_vec(), 1))]).unwrap();
+        assert!(matches!(q.quarantine(b"large"), Err(Error::Full)));
+        let path = q.quarantine(b"wire").unwrap();
+        drop(q);
+        let mut q = Queue::open_limited(dir.path(), 9, 10, 2).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wire");
+        assert_eq!(q.quarantine(b"wire").unwrap(), path);
+        assert!(!q.available());
+        let entry = q.entries()[0].clone();
+        assert_eq!(q.read(&entry, 5).unwrap(), b"first");
+        q.ack(&[entry]).unwrap();
+        assert!(matches!(
+            q.append_group([Ok((vec![0; 6], 1))]),
+            Err(Error::Full)
+        ));
+        q.append_group([Ok((vec![0; 1], 1))]).unwrap();
+        assert!(!q.available());
+    }
 
     #[test]
     fn quota_rejection_retains_confirmed_data_after_reopen() {
@@ -632,6 +728,9 @@ mod tests {
             queue
                 .append_group([Ok((b"durable-before-response".to_vec(), 1))])
                 .unwrap();
+            if phase == "after-quarantine" {
+                queue.quarantine(b"exact-wire").unwrap();
+            }
             fs::write(dir.join("ready"), b"ready").unwrap();
             loop {
                 std::thread::park();
@@ -641,7 +740,7 @@ mod tests {
 
     #[test]
     fn sigkill_before_publication_and_after_commit_recovers_atomic_groups() {
-        for phase in ["before-publication", "after-commit"] {
+        for phase in ["before-publication", "after-commit", "after-quarantine"] {
             let dir = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "tests::crash_worker", "--nocapture"])
@@ -665,6 +764,12 @@ mod tests {
             if phase == "before-publication" {
                 assert!(queue.entries().is_empty());
             } else {
+                if phase == "after-quarantine" {
+                    assert_eq!(
+                        fs::read(dir.path().join("quarantine/0-0.zst")).unwrap(),
+                        b"exact-wire"
+                    );
+                }
                 assert_eq!(
                     queue.read(&queue.entries()[0], 100).unwrap(),
                     b"durable-before-response"

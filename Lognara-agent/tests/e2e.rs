@@ -266,6 +266,24 @@ async fn retries_while_relay_is_unavailable() {
 }
 
 #[tokio::test]
+async fn quarantines_permanent_rejection_and_delivers_next() {
+    let mut relay = fake_relay(&[StatusCode::PAYLOAD_TOO_LARGE; 6]).await;
+    let agent = start_agent(relay.url.clone(), 1, Duration::from_secs(60)).await;
+    send_log(&agent, "text/plain", "bad").await;
+    send_log(&agent, "text/plain", "next").await;
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("next")]);
+    let file = std::fs::read_dir(agent._dir.path().join("quarantine"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let body = std::fs::read(file.path()).unwrap();
+    let bodies = relay.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 7);
+    assert!(bodies[..6].iter().all(|b| b.as_ref() == body.as_slice()));
+}
+
+#[tokio::test]
 async fn retains_batch_rejected_by_relay() {
     let mut relay = fake_relay(&[StatusCode::BAD_REQUEST]).await;
     let agent = start_agent(relay.url.clone(), 1, Duration::from_secs(60)).await;

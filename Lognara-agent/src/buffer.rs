@@ -428,6 +428,22 @@ impl Buffer {
         .await
         .map_err(|e| io::Error::other(e.to_string()))?
     }
+    pub(crate) async fn quarantine(
+        self: &Arc<Self>,
+        body: Bytes,
+    ) -> Result<std::path::PathBuf, Error> {
+        let permit = self.jobs.clone().acquire_owned().await.unwrap();
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut queue = state.queue.lock().unwrap();
+            let result = queue.quarantine(&body);
+            state.refresh(&queue);
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
     pub async fn ack_async(self: &Arc<Self>, pending: Pending) -> Result<(), Error> {
         let job = self
             .jobs

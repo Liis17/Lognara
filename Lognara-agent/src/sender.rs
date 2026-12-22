@@ -62,6 +62,7 @@ impl Sender {
         }
     }
     async fn flush(&mut self, partial: bool) {
+        let mut rejected = lognara_spool::Rejections::default();
         let mut backoff = Duration::from_millis(100);
         loop {
             if self.pending.is_none() {
@@ -93,27 +94,48 @@ impl Sender {
                 result = request => result,
                 _ = self.shutdown.cancelled() => return,
             };
-            match response {
+            let finished = match response {
                 Ok(response) if response.status().is_success() => {
                     self.buffer.telemetry.delivered();
-                    let pending = self.pending.take().unwrap();
-                    if let Err(e) = self.buffer.ack_async(pending).await {
-                        self.buffer.set_ready(false);
-                        error!(error = %e, "agent spool ACK failed; delivery paused");
-                        return;
-                    }
-                    self.buffer.set_ready(true);
-                    backoff = Duration::from_millis(100);
-                    continue;
+                    true
                 }
                 Ok(response) => {
                     self.buffer.telemetry.failed();
-                    warn!(status = %response.status(), "relay rejected batch; exact bytes retained");
+                    let status = response.status();
+                    if rejected.record(status.as_u16()) {
+                        match self.buffer.quarantine(pending.body.clone()).await {
+                            Ok(path) => {
+                                error!(file = %path.display(), %status, "batch quarantined after repeated rejection");
+                                true
+                            }
+                            Err(error) => {
+                                error!(%error, %status, "quarantine failed; retaining batch");
+                                false
+                            }
+                        }
+                    } else {
+                        warn!(%status, "batch rejected; exact bytes retained");
+                        false
+                    }
                 }
                 Err(e) => {
+                    rejected.record(0);
                     self.buffer.telemetry.failed();
                     warn!(error = %e, "relay unavailable; exact bytes retained");
+                    false
                 }
+            };
+            if finished {
+                let pending = self.pending.take().unwrap();
+                if let Err(e) = self.buffer.ack_async(pending).await {
+                    self.buffer.set_ready(false);
+                    error!(error = %e, "agent spool ACK failed; delivery paused");
+                    return;
+                }
+                self.buffer.set_ready(true);
+                rejected = Default::default();
+                backoff = Duration::from_millis(100);
+                continue;
             }
             tokio::select! {
                 _ = time::sleep(backoff) => {},

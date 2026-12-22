@@ -566,6 +566,39 @@ async fn split_batches_survive_spool_restart_with_identical_retry_bytes() {
 }
 
 #[tokio::test]
+async fn quarantine_preserves_exact_core_body_and_unblocks_sender() {
+    let mut core = fake_core().await;
+    core.respond(StatusCode::BAD_REQUEST);
+    let spool = tempfile::tempdir().unwrap();
+    let mut cfg = config(&core, spool.path());
+    cfg.batch_size = 1;
+    let relay = start_relay(cfg).await;
+    assert_eq!(
+        send(&relay, &agent_batch("api", &["bad"])).await,
+        StatusCode::ACCEPTED
+    );
+    eventually(|| core.requests() == 1).await;
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        send(&relay, &agent_batch("api", &["next"])).await,
+        StatusCode::ACCEPTED
+    );
+    eventually(|| core.requests() >= 6 && spooled(spool.path()) == 1).await;
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    core.respond(StatusCode::OK);
+    assert_eq!(messages(&core.next_batch().await.groups[0]), ["next"]);
+    let file = std::fs::read_dir(spool.path().join("quarantine"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(file.path()).unwrap(),
+        core.bodies.lock().unwrap()[0].to_vec()
+    );
+}
+
+#[tokio::test]
 async fn retains_batch_rejected_by_core() {
     let mut core = fake_core().await;
     core.respond(StatusCode::BAD_REQUEST);

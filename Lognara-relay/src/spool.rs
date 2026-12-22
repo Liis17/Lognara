@@ -1,5 +1,6 @@
 //! Подтверждённые тела запросов core: атомарные группы, без вытеснения.
 
+use bytes::Bytes;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -141,6 +142,19 @@ impl Spool {
         })
         .await
         .map_err(|e| Error::Io(io::Error::other(e)))?
+    }
+    pub(crate) async fn quarantine(&self, body: Bytes) -> Result<std::path::PathBuf, Error> {
+        let permit = self.state.reads.clone().acquire_owned().await.unwrap();
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut queue = state.queue.lock().unwrap();
+            let result = queue.quarantine(&body);
+            state.refresh(&queue);
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     pub async fn remove_oldest(&self) -> Result<(), Error> {
         let state = self.state.clone();
