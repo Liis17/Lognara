@@ -57,6 +57,8 @@ import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataStateContent
 import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.localTimestamp
 import com.lognara.client.ui.theme.LognaraPalette
 import com.lognara.client.ui.theme.LognaraSemanticColors
@@ -98,9 +100,15 @@ fun InfrastructureScreen(api: LognaraApi, session: DeviceSession, onSettings: ()
                 SettingsButton(onSettings)
             },
         )
+        SnapshotNotice(
+            state,
+            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            showProgress = false,
+            onRetry = viewModel::reload,
+        )
         Box(Modifier.weight(1f)) {
             PullToRefreshBox(
-                isRefreshing = state is DataLoadState.Loading,
+                isRefreshing = state.isLoading,
                 onRefresh = viewModel::reload,
                 modifier = Modifier.fillMaxSize(),
             ) {

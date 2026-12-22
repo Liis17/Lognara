@@ -19,12 +19,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.lognara.client.ui.AppViewModel
 import com.lognara.client.ui.AppNavigation
+import com.lognara.client.ui.screens.data.LocalDockUnreachable
 import com.lognara.client.ui.theme.LognaraTheme
 
 class MainActivity : ComponentActivity() {
@@ -63,7 +65,9 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         Box(Modifier.weight(1f)) {
-                            AppNavigation(appViewModel)
+                            CompositionLocalProvider(LocalDockUnreachable provides offline) {
+                                AppNavigation(appViewModel)
+                            }
                         }
                     }
                 }

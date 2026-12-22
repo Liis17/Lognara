@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lognara.client.R
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LevelCounts
 import com.lognara.client.data.LogEvent
@@ -78,8 +79,11 @@ import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.RangeSelector
+import com.lognara.client.ui.screens.data.SnapshotNotice
 import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.loadErrorText
 import com.lognara.client.ui.screens.data.localTimestamp
+import com.lognara.client.ui.screens.data.periodLabel
 import com.lognara.client.ui.theme.LognaraPalette
 import java.net.URI
 import java.time.Instant
@@ -92,7 +96,7 @@ import java.util.Locale
 fun LogsScreen(
     api: LognaraApi,
     session: DeviceSession,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
     onSettings: () -> Unit,
 ) {
     val viewModel: LogsViewModel = viewModel(key = "logs-${session.deviceId}") {
@@ -179,18 +183,25 @@ fun LogsScreen(
             DataLoadState.Loading -> item {
                 LogsStateCard(loading = true, text = stringResource(R.string.data_loading))
             }
-            DataLoadState.Error -> item {
+            is DataLoadState.Error -> item {
                 LogsStateCard(
-                    text = stringResource(R.string.data_load_error),
+                    text = loadErrorText(result),
                     actionText = stringResource(R.string.retry),
                     onAction = viewModel::reload,
                 )
             }
             is DataLoadState.Content -> {
                 val data = result.value
+                item(key = "snapshot") {
+                    SnapshotNotice(
+                        result,
+                        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                        onRetry = viewModel::reload,
+                    )
+                }
                 data.summary?.let { summary ->
                     item(key = "summary") {
-                        SummaryCard(summary = summary, range = state.range, modifier = Modifier.padding(horizontal = 16.dp))
+                        SummaryCard(summary = summary, range = state.range, period = periodLabel(state.range, result), modifier = Modifier.padding(horizontal = 16.dp))
                     }
                     item(key = "space-summary") { Spacer(Modifier.height(12.dp)) }
                 }
@@ -228,7 +239,7 @@ fun LogsScreen(
                             isLast = index == data.events.lastIndex,
                             modifier = Modifier.padding(horizontal = 16.dp),
                         ) {
-                            EventListRow(event = event, onClick = { onOpenEvent(event) })
+                            EventListRow(event = event, onClick = { onOpenEvent(event, result.parts.firstOrNull()) })
                         }
                     }
                     if (state.pagingError || data.nextCursor != null) {
@@ -317,9 +328,9 @@ private fun LevelFilterPill(level: LogLevel, selected: Boolean, onClick: () -> U
 }
 
 @Composable
-private fun SummaryCard(summary: SummaryResponse, range: DataRange, modifier: Modifier = Modifier) {
+private fun SummaryCard(summary: SummaryResponse, range: DataRange, period: String, modifier: Modifier = Modifier) {
     val locale = LocalLocale.current.platformLocale
-    val chartDescription = stringResource(R.string.logs_chart_description, stringResource(range.label))
+    val chartDescription = stringResource(R.string.logs_chart_description, period)
     val levels = listOf(
         LogLevel.TRACE,
         LogLevel.DEBUG,
@@ -336,7 +347,7 @@ private fun SummaryCard(summary: SummaryResponse, range: DataRange, modifier: Mo
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                SectionLabel(stringResource(R.string.logs_summary_title, stringResource(range.label)))
+                SectionLabel(stringResource(R.string.logs_summary_title, period))
                 Text(
                     formatDataNumber(summary.total, locale),
                     fontSize = 26.sp,

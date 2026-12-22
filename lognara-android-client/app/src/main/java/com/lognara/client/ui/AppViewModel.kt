@@ -11,6 +11,7 @@ import com.lognara.client.data.AppSettings
 import com.lognara.client.data.AvailableUpdate
 import com.lognara.client.data.CacheLimits
 import com.lognara.client.data.CacheUsage
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.InstallerEvent
 import com.lognara.client.data.LogEvent
@@ -66,6 +67,8 @@ data class AppUpdateUiState(
     val error: String? = null,
 )
 
+data class SelectedEvent(val event: LogEvent, val snapshot: DataSnapshot?)
+
 enum class SettingsError { Network, Server, Redirect, InvalidResponse }
 enum class LoginNotice { DeviceStillListed }
 
@@ -90,7 +93,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     private val _session = MutableStateFlow<DeviceSession?>(null)
     val session = _session.asStateFlow()
 
-    private val _selectedEvents = MutableStateFlow<Map<String, LogEvent>>(emptyMap())
+    private val _selectedEvents = MutableStateFlow<Map<String, SelectedEvent>>(emptyMap())
     val selectedEvents = _selectedEvents.asStateFlow()
 
     private val _issuesRefreshKey = MutableStateFlow(0)
@@ -192,8 +195,8 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         if (!_pairing.value.isConnecting) _pairing.value = PairingUiState()
     }
 
-    fun selectEvent(event: LogEvent) {
-        _selectedEvents.update { it + (event.id to event) }
+    fun selectEvent(event: LogEvent, snapshot: DataSnapshot?) {
+        _selectedEvents.update { it + (event.id to SelectedEvent(event, snapshot)) }
     }
 
     fun refreshIssues() {

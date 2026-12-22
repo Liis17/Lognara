@@ -150,8 +150,8 @@ fun AppNavigation(viewModel: AppViewModel) {
                     session = activeSession,
                     api = viewModel.container.api,
                     onSettings = { navController.navigate(SETTINGS) },
-                    onOpenEvent = { event ->
-                        viewModel.selectEvent(event)
+                    onOpenEvent = { event, snapshot ->
+                        viewModel.selectEvent(event, snapshot)
                         navController.navigate("event-detail?eventId=${Uri.encode(event.id)}")
                     },
                     onOpenIssue = { issue: Issue, range: DataRange, service: String ->
@@ -212,8 +212,8 @@ fun AppNavigation(viewModel: AppViewModel) {
                     service = entry.arguments?.getString("service").orEmpty(),
                     onBack = { navController.popBackStack() },
                     onStatusChanged = viewModel::refreshIssues,
-                    onOpenEvent = { event ->
-                        viewModel.selectEvent(event)
+                    onOpenEvent = { event, snapshot ->
+                        viewModel.selectEvent(event, snapshot)
                         navController.navigate("event-detail?eventId=${Uri.encode(event.id)}")
                     },
                 )
@@ -223,10 +223,11 @@ fun AppNavigation(viewModel: AppViewModel) {
             route = EVENT_DETAIL,
             arguments = listOf(navArgument("eventId") { type = NavType.StringType }),
         ) { entry ->
-            val event = selectedEvents[entry.arguments?.getString("eventId").orEmpty()]
-            if (event != null) {
+            val selectedEvent = selectedEvents[entry.arguments?.getString("eventId").orEmpty()]
+            if (selectedEvent != null) {
                 EventDetailScreen(
-                    event = event,
+                    event = selectedEvent.event,
+                    snapshot = selectedEvent.snapshot,
                     onBack = { navController.popBackStack() },
                     onOpenTrace = { selected ->
                         val center = runCatching { Instant.parse(selected.timestamp) }.getOrDefault(Instant.now())
@@ -260,8 +261,8 @@ fun AppNavigation(viewModel: AppViewModel) {
                     from = entry.arguments?.getString("from").orEmpty(),
                     to = entry.arguments?.getString("to").orEmpty(),
                     onBack = { navController.popBackStack() },
-                    onOpenEvent = { event ->
-                        viewModel.selectEvent(event)
+                    onOpenEvent = { event, snapshot ->
+                        viewModel.selectEvent(event, snapshot)
                         navController.navigate("event-detail?eventId=${Uri.encode(event.id)}")
                     },
                 )

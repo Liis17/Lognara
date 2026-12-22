@@ -120,8 +120,9 @@ class LognaraApi(
         session: DeviceSession,
         method: String,
         path: String,
-        body: JsonElement,
-    ): DeviceJsonResult<T> = readJson(session, method, path, body, rollingWindow = true) { decodeJson<T>(it) }
+        body: JsonElement? = null,
+        rollingWindow: Boolean = true,
+    ): DeviceJsonResult<T> = readJson(session, method, path, body, rollingWindow) { decodeJson<T>(it) }
 
     private suspend fun <T> readJson(
         session: DeviceSession,
@@ -132,7 +133,10 @@ class LognaraApi(
         decode: (String) -> T,
     ): DeviceJsonResult<T> {
         val cache = responseCache?.takeIf { DeviceApiRoutes.isCacheableRead(method, path) }
-            ?: return DeviceJsonResult(decode(authenticated(session, method, path, body)), body)
+        if (cache == null) {
+            val value = decode(authenticated(session, method, path, body))
+            return DeviceJsonResult(value, body, dataSnapshot(System.currentTimeMillis(), fromCache = false, body))
+        }
         val key = deviceResponseKey(method, path, body, rollingWindow)
         val requestEpoch = cache.epoch
         val responseBody = try {
@@ -144,12 +148,13 @@ class LognaraApi(
             } catch (_: ApiException.InvalidResponse) {
                 throw offline
             }
-            return DeviceJsonResult(value, snapshot.requestBody)
+            val request = snapshot.requestBody ?: body
+            return DeviceJsonResult(value, snapshot.requestBody, dataSnapshot(snapshot.capturedAt, fromCache = true, request))
         }
+        val capturedAt = System.currentTimeMillis()
         val value = decode(responseBody)
-        val snapshot = DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }, System.currentTimeMillis())
-        cache.write(session, key, snapshot, requestEpoch)
-        return DeviceJsonResult(value, body)
+        cache.write(session, key, DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }, capturedAt), requestEpoch)
+        return DeviceJsonResult(value, body, dataSnapshot(capturedAt, fromCache = false, body))
     }
 
     suspend fun authenticated(
@@ -287,5 +292,3 @@ sealed class ApiException(cause: IOException? = null) : IOException(cause) {
     data object TooLarge : ApiException()
     data class Server(val status: Int, val code: String) : ApiException()
 }
-
-internal data class DeviceJsonResult<T>(val value: T, val requestBody: JsonElement?)

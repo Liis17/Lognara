@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.lognara.client.R
 import com.lognara.client.data.ApiException
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceApiRoutes
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.Issue
@@ -43,7 +44,7 @@ fun HomeScreen(
     session: DeviceSession,
     api: LognaraApi,
     onSettings: () -> Unit,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
     onOpenIssue: (Issue, DataRange, String) -> Unit,
     issuesRefreshKey: Int,
     onIssueStatusChanged: () -> Unit,
@@ -61,13 +62,14 @@ fun HomeScreen(
                 IssueStatus.OPEN,
                 "",
             ).copy(limit = 1)
-            api.authenticatedJson<IssueResponse>(
+            val result = api.authenticatedJsonWithRequest<IssueResponse>(
                 session,
                 "POST",
                 DeviceApiRoutes.ISSUE_SEARCH,
                 apiJson.encodeToJsonElement(IssueSearchRequest.serializer(), request),
-                rollingWindow = true,
-            ).counts.open
+            )
+            // У счётчика нет места для даты снимка, поэтому сохранённое число за текущее не выдаётся.
+            if (result.snapshot.fromCache) openIssues else result.value.counts.open
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: ApiException.Unauthorized) {

@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lognara.client.R
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LogEvent
 import com.lognara.client.data.LogLevel
@@ -71,7 +72,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
-fun LiveScreen(api: LognaraApi, session: DeviceSession, onOpenEvent: (LogEvent) -> Unit, onSettings: () -> Unit) {
+fun LiveScreen(api: LognaraApi, session: DeviceSession, onOpenEvent: (LogEvent, DataSnapshot?) -> Unit, onSettings: () -> Unit) {
     val viewModel: LiveViewModel = viewModel(key = "live-${session.deviceId}") {
         LiveViewModel(api, session)
     }
@@ -234,7 +235,7 @@ fun LiveScreen(api: LognaraApi, session: DeviceSession, onOpenEvent: (LogEvent) 
                                 service = event.service,
                                 server = event.server,
                                 message = event.message,
-                                onClick = { onOpenEvent(event) },
+                                onClick = { onOpenEvent(event, null) },
                                 highlighted = index == 0,
                             )
                             if (index < filteredEvents.lastIndex) RowDivider()

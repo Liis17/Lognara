@@ -11,4 +11,10 @@
     <string name="saved_data_clear">Очистить</string>
     <string name="saved_data_clear_title">Очистить сохранённые данные?</string>
     <string name="saved_data_clear_message">Без связи с Dock ранее загруженные экраны станут недоступны. Устройство останется подключённым.</string>
+    <string name="snapshot_saved">Сохранённые данные от %1$s</string>
+    <string name="snapshot_mixed">Данные сохранены в разное время: от %1$s до %2$s</string>
+    <string name="snapshot_partial">Часть данных сохранена %1$s</string>
+    <string name="snapshot_period">Период: %1$s</string>
+    <string name="snapshot_refresh_failed">Обновить данные не удалось: запрос завершился ошибкой.</string>
+    <string name="data_offline_missing">Нет связи с Dock, а для этого запроса ничего не сохранено. Загрузка повторится после восстановления связи.</string>
 </resources>

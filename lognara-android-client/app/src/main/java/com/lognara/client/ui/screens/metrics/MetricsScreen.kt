@@ -94,7 +94,15 @@ import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.DataStateContent
 import com.lognara.client.ui.screens.data.RangeSelector
+import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.failed
 import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.hasSnapshotNotice
+import com.lognara.client.ui.screens.data.isLoading
+import com.lognara.client.ui.screens.data.loadErrorText
+import com.lognara.client.ui.screens.data.loaded
+import com.lognara.client.ui.screens.data.periodLabel
+import com.lognara.client.ui.screens.data.startLoading
 import com.lognara.client.ui.theme.LognaraPalette
 import com.lognara.client.ui.theme.LognaraSemanticColors
 import java.time.Instant
@@ -126,6 +134,7 @@ fun MetricsScreen(
     val selectedSource by viewModel.selectedSource.collectAsStateWithLifecycle()
     val catalog by viewModel.catalog.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val catalogNotice = hasSnapshotNotice(catalog)
     val favoriteCount = (overview as? DataLoadState.Content<MetricsOverview>)?.value?.favorites?.size ?: 0
 
     Column(Modifier.fillMaxSize()) {
@@ -134,8 +143,14 @@ fun MetricsScreen(
             subtitle = stringResource(R.string.metrics_favorites_subtitle, favoriteCount),
             actions = { SettingsButton(onSettings) },
         )
+        SnapshotNotice(
+            overview,
+            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            showProgress = false,
+            onRetry = viewModel::reload,
+        )
         PullToRefreshBox(
-            isRefreshing = overview is DataLoadState.Loading,
+            isRefreshing = overview.isLoading,
             onRefresh = viewModel::reload,
             modifier = Modifier.weight(1f),
         ) {
@@ -174,6 +189,7 @@ fun MetricsScreen(
                                 FavoriteMetricCard(
                                     metric = metric,
                                     range = state.miniRange,
+                                    refreshKey = state.refreshKey,
                                     viewModel = viewModel,
                                     onClick = { onOpenMetric(metric) },
                                 )
@@ -219,11 +235,14 @@ fun MetricsScreen(
                                 )
                             }
                         }
+                        if (catalogNotice) {
+                            item { SnapshotNotice(catalog, onRetry = viewModel::reloadCatalog) }
+                        }
                         when (val result = catalog) {
                             DataLoadState.Loading -> item { LoadingMetricCatalog() }
-                            DataLoadState.Error -> item {
+                            is DataLoadState.Error -> item {
                                 Column {
-                                    Text(stringResource(R.string.metric_catalog_error), color = LognaraSemanticColors.error)
+                                    Text(if (result.offline) loadErrorText(result) else stringResource(R.string.metric_catalog_error), color = LognaraSemanticColors.error)
                                     TextButton(onClick = viewModel::reloadCatalog) { Text(stringResource(R.string.retry)) }
                                 }
                             }
@@ -315,6 +334,7 @@ private fun MissingFavoriteCard(key: MetricKey) {
 private fun FavoriteMetricCard(
     metric: SeriesMetric,
     range: DataRange,
+    refreshKey: Int,
     viewModel: MetricsViewModel,
     onClick: () -> Unit,
 ) {
@@ -332,17 +352,18 @@ private fun FavoriteMetricCard(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(metric, range, retry, isResumed) {
+    LaunchedEffect(metric, range, retry, refreshKey, isResumed) {
         if (!isResumed || metric.definition?.enabled == false) return@LaunchedEffect
-        preview = DataLoadState.Loading
+        preview = preview.startLoading(sameRequest = true)
         try {
-            preview = DataLoadState.Content(viewModel.loadPreview(metric, range))
+            val result = viewModel.loadPreview(metric, range)
+            preview = preview.loaded(result.value, listOf(result.snapshot))
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: ApiException.Unauthorized) {
             return@LaunchedEffect
-        } catch (_: Exception) {
-            preview = DataLoadState.Error
+        } catch (exception: Exception) {
+            preview = preview.failed(exception)
         }
     }
 
@@ -417,6 +438,8 @@ private fun FavoriteMetricCard(
             preview is DataLoadState.Loading -> Text(stringResource(R.string.metric_preview_loading), fontSize = 12.sp, color = LognaraPalette.TextMuted)
         }
 
+        SnapshotNotice(preview)
+
         if (values.isNotEmpty()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -488,6 +511,8 @@ fun MetricDetailsScreen(
         MetricDetailsViewModel(api, session, key)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val metricNotice = hasSnapshotNotice(state.metric)
+    val chartNotice = hasSnapshotNotice(state.chart)
     var environmentMenu by remember { mutableStateOf(false) }
 
     Column(
@@ -520,6 +545,9 @@ fun MetricDetailsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    if (metricNotice) {
+                        item { SnapshotNotice(state.metric, onRetry = viewModel::retryMetric) }
+                    }
                     item {
                         Column(
                             Modifier.padding(horizontal = 4.dp),
@@ -586,13 +614,16 @@ fun MetricDetailsScreen(
                                 Text(stringResource(R.string.metric_chart_loading), color = LognaraPalette.TextMuted)
                             }
                         }
-                        DataLoadState.Error -> item {
+                        is DataLoadState.Error -> item {
                             Column {
-                                Text(stringResource(R.string.metric_chart_error), color = LognaraSemanticColors.error)
+                                Text(if (chart.offline) loadErrorText(chart) else stringResource(R.string.metric_chart_error), color = LognaraSemanticColors.error)
                                 TextButton(onClick = viewModel::retryChart) { Text(stringResource(R.string.retry)) }
                             }
                         }
                         is DataLoadState.Content -> {
+                            if (chartNotice) {
+                                item { SnapshotNotice(chart, onRetry = viewModel::retryChart) }
+                            }
                             val values = chart.value.series.flatMap { it.values }.filterNotNull().filter(Double::isFinite)
                             if (values.isEmpty()) {
                                 item { Text(stringResource(R.string.metric_chart_empty), color = LognaraPalette.TextMuted) }
@@ -611,7 +642,7 @@ fun MetricDetailsScreen(
                                         )
                                     }
                                 }
-                                item { MetricSeriesChart(chart.value, metric, state.range) }
+                                item { MetricSeriesChart(chart.value, metric, state.range, periodLabel(state.range, chart)) }
                                 item {
                                     Text(
                                         stringResource(
@@ -671,7 +702,7 @@ private fun MetricSplitChip(text: String, selected: Boolean, onClick: () -> Unit
 }
 
 @Composable
-private fun MetricSeriesChart(chart: SeriesReply, metric: SeriesMetric, range: DataRange) {
+private fun MetricSeriesChart(chart: SeriesReply, metric: SeriesMetric, range: DataRange, period: String) {
     val scale = remember(chart.series) {
         chartScale(chart.series.flatMap { it.values })
     } ?: return
@@ -707,7 +738,7 @@ private fun MetricSeriesChart(chart: SeriesReply, metric: SeriesMetric, range: D
     val chartDescription = stringResource(
         R.string.metrics_chart_accessibility,
         metric.definition?.title?.takeIf(String::isNotBlank) ?: metric.name,
-        stringResource(range.label),
+        period,
         axisFormatter.format(scale.maximum),
         axisFormatter.format(scale.minimum),
     )

@@ -19,6 +19,9 @@ import com.lognara.client.data.apiJson
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.TimeWindow
+import com.lognara.client.ui.screens.data.failed
+import com.lognara.client.ui.screens.data.loaded
+import com.lognara.client.ui.screens.data.startLoading
 import com.lognara.client.ui.screens.data.timeWindow
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
@@ -72,6 +75,7 @@ class IssuesViewModel(private val api: LognaraApi, private val session: DeviceSe
     private val _state = MutableStateFlow(IssuesUiState())
     val state = _state.asStateFlow()
     private var loadJob: Job? = null
+    private var loadedQuery: Triple<DataRange, IssueStatus, String>? = null
 
     init {
         load()
@@ -103,41 +107,42 @@ class IssuesViewModel(private val api: LognaraApi, private val session: DeviceSe
         val window = timeWindow(current.range)
         val request = buildIssueSearchRequest(window, current.range, current.status, current.service)
         val servicesRequest = buildIssueServicesRequest(window)
-        _state.value = current.copy(result = DataLoadState.Loading)
+        val query = Triple(current.range, current.status, current.service)
+        _state.value = current.copy(result = current.result.startLoading(query == loadedQuery))
+        loadedQuery = query
         loadJob = viewModelScope.launch {
             try {
-                val response = api.authenticatedJson<IssueResponse>(
+                val response = api.authenticatedJsonWithRequest<IssueResponse>(
                     session,
                     "POST",
                     DeviceApiRoutes.ISSUE_SEARCH,
                     apiJson.encodeToJsonElement(IssueSearchRequest.serializer(), request),
-                    rollingWindow = true,
                 )
                 val groups = try {
-                    api.authenticatedJson<GroupResponse>(
+                    api.authenticatedJsonWithRequest<GroupResponse>(
                         session,
                         "POST",
                         DeviceApiRoutes.GROUP_BY,
                         apiJson.encodeToJsonElement(GroupRequest.serializer(), servicesRequest),
-                        rollingWindow = true,
-                    ).groups
+                    )
                 } catch (_: ApiException.Offline) {
-                    emptyList()
+                    null
                 }
                 _state.value = _state.value.copy(
-                    result = DataLoadState.Content(
+                    result = _state.value.result.loaded(
                         IssuesPageData(
-                            response = response,
-                            services = groups.mapNotNull { it.values["service"] }.distinct().sorted(),
+                            response = response.value,
+                            services = groups?.value?.groups.orEmpty().mapNotNull { it.values["service"] }.distinct().sorted(),
                         ),
+                        listOfNotNull(response.snapshot, groups?.snapshot),
                     ),
                 )
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(result = DataLoadState.Error)
+            } catch (exception: Exception) {
+                _state.value = _state.value.copy(result = _state.value.result.failed(exception))
             }
         }
     }
@@ -179,7 +184,8 @@ class IssueDetailsViewModel(
                 }
                 api.authenticated(session, "POST", path)
                 onStatusChanged()
-                load()
+                // Прежний статус больше не действует, поэтому карточка не остаётся на экране.
+                load(sameRequest = false)
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
@@ -192,7 +198,7 @@ class IssueDetailsViewModel(
         }
     }
 
-    private fun load() {
+    private fun load(sameRequest: Boolean = true) {
         loadJob?.cancel()
         val window = timeWindow(range)
         val request = IssueDetailsRequest(
@@ -201,23 +207,22 @@ class IssueDetailsViewModel(
             filters = issueFilters(service),
             interval_seconds = issueIntervalSeconds(range),
         )
-        _state.value = _state.value.copy(result = DataLoadState.Loading)
+        _state.value = _state.value.copy(result = _state.value.result.startLoading(sameRequest))
         loadJob = viewModelScope.launch {
             try {
-                val response = api.authenticatedJson<IssueDetailsResponse>(
+                val response = api.authenticatedJsonWithRequest<IssueDetailsResponse>(
                     session,
                     "POST",
                     DeviceApiRoutes.issueDetails(fingerprint),
                     apiJson.encodeToJsonElement(IssueDetailsRequest.serializer(), request),
-                    rollingWindow = true,
                 )
-                _state.value = _state.value.copy(result = DataLoadState.Content(response))
+                _state.value = _state.value.copy(result = _state.value.result.loaded(response.value, listOf(response.snapshot)))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(result = DataLoadState.Error)
+            } catch (exception: Exception) {
+                _state.value = _state.value.copy(result = _state.value.result.failed(exception))
             }
         }
     }

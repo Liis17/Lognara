@@ -9,6 +9,9 @@ import com.lognara.client.data.InfrastructureNode
 import com.lognara.client.data.InfrastructureResponse
 import com.lognara.client.data.LognaraApi
 import com.lognara.client.ui.screens.data.DataLoadState
+import com.lognara.client.ui.screens.data.failed
+import com.lognara.client.ui.screens.data.loaded
+import com.lognara.client.ui.screens.data.startLoading
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,18 +65,21 @@ class InfrastructureViewModel(private val api: LognaraApi, private val session: 
 
     fun reload() {
         loadJob?.cancel()
-        _state.value = DataLoadState.Loading
+        _state.value = _state.value.startLoading(sameRequest = true)
         loadJob = viewModelScope.launch {
             try {
-                _state.value = DataLoadState.Content(
-                    api.authenticatedJson(session, "GET", DeviceApiRoutes.INFRASTRUCTURE),
+                val result = api.authenticatedJsonWithRequest<InfrastructureResponse>(
+                    session,
+                    "GET",
+                    DeviceApiRoutes.INFRASTRUCTURE,
                 )
+                _state.value = _state.value.loaded(result.value, listOf(result.snapshot))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = DataLoadState.Error
+            } catch (exception: Exception) {
+                _state.value = _state.value.failed(exception)
             }
         }
     }
