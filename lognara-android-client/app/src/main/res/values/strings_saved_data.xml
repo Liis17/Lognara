@@ -17,4 +17,13 @@
     <string name="snapshot_period">Период: %1$s</string>
     <string name="snapshot_refresh_failed">Обновить данные не удалось: запрос завершился ошибкой.</string>
     <string name="data_offline_missing">Нет связи с Dock, а для этого запроса ничего не сохранено. Загрузка повторится после восстановления связи.</string>
+    <string name="saved_logs_source_dock">Dock</string>
+    <string name="saved_logs_source_device">На устройстве</string>
+    <string name="saved_logs_range_all">Все</string>
+    <string name="saved_logs_searching">Ищем в сохранённых логах…</string>
+    <string name="saved_logs_none">На устройстве нет сохранённых логов.</string>
+    <string name="saved_logs_no_match">Совпадений нет. Проверено сохранённых событий: %1$d.</string>
+    <string name="saved_logs_found">Найдено %1$d из %2$d сохранённых событий</string>
+    <string name="saved_logs_limited">Показаны %1$d самых новых. Уточните фильтры, чтобы увидеть остальные.</string>
+    <string name="saved_logs_scope">Поиск идёт только по ранее загруженным событиям, это не весь журнал.</string>
 </resources>

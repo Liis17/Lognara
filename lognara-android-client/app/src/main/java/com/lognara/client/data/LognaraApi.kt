@@ -61,6 +61,9 @@ class LognaraApi(
         responseCache?.activate(session)
     }
 
+    suspend fun searchSavedLogs(session: DeviceSession, filter: SavedLogFilter): SavedLogResult =
+        responseCache?.searchLogs(session, filter) ?: SavedLogResult(emptyList(), 0, 0)
+
     suspend fun pair(payload: PairPayload, deviceName: String): PairResult {
         val jsonBody = apiJson.encodeToString(PairRequest(payload.code, deviceName))
         return try {

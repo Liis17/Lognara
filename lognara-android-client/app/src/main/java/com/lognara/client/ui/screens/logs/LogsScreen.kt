@@ -26,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,7 @@ import com.lognara.client.ui.components.RowDivider
 import com.lognara.client.ui.components.ScreenHeader
 import com.lognara.client.ui.components.SearchField
 import com.lognara.client.ui.components.SectionLabel
+import com.lognara.client.ui.components.SegmentedSelector
 import com.lognara.client.ui.components.SettingsButton
 import com.lognara.client.ui.components.levelColor
 import com.lognara.client.ui.components.monoStyle
@@ -108,9 +110,25 @@ fun LogsScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf(state.query) }
     var service by rememberSaveable { mutableStateOf(state.service) }
+    var savedOnly by rememberSaveable { mutableStateOf(false) }
+    var savedRange by rememberSaveable { mutableStateOf<DataRange?>(null) }
+    val savedLogs: SavedLogsViewModel = viewModel(key = "saved-logs-${session.deviceId}") {
+        SavedLogsViewModel(api, session)
+    }
+    val savedResult by savedLogs.result.collectAsStateWithLifecycle()
+    fun search() {
+        if (savedOnly) {
+            savedLogs.search(query, service, state.levels, savedRange, force = true)
+        } else {
+            viewModel.search(query, service)
+        }
+    }
     var serviceDialog by rememberSaveable { mutableStateOf(false) }
     var serviceDraft by rememberSaveable { mutableStateOf("") }
-    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::reload)
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock && !savedOnly, state.result.isLoading, viewModel::reload)
+    LaunchedEffect(savedOnly, savedRange, state.levels) {
+        if (savedOnly) savedLogs.search(query, service, state.levels, savedRange, force = false)
+    }
     val host = remember(session.serverUrl) {
         runCatching { URI(session.serverUrl).host }.getOrNull() ?: session.serverUrl
     }
@@ -133,18 +151,41 @@ fun LogsScreen(
                 value = query,
                 onValueChange = { query = it },
                 placeholder = stringResource(R.string.logs_search_label),
-                onSearch = { viewModel.search(query, service) },
+                onSearch = { search() },
                 trailing = { FieldHint(stringResource(R.string.logs_service_hint)) },
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
+        item(key = "space-source") { Spacer(Modifier.height(12.dp)) }
+        item {
+            SegmentedSelector(
+                options = listOf(false, true),
+                selected = savedOnly,
+                label = { saved -> stringResource(if (saved) R.string.saved_logs_source_device else R.string.saved_logs_source_dock) },
+                onSelect = { saved ->
+                    savedOnly = saved
+                    if (saved) search() else viewModel.applySearch(query, service)
+                },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
         item(key = "space-range") { Spacer(Modifier.height(12.dp)) }
         item {
-            RangeSelector(
-                selected = state.range,
-                onSelect = viewModel::setRange,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
+            if (savedOnly) {
+                SegmentedSelector(
+                    options = DataRange.entries + null,
+                    selected = savedRange,
+                    label = { range -> stringResource(range?.label ?: R.string.saved_logs_range_all) },
+                    onSelect = { savedRange = it },
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            } else {
+                RangeSelector(
+                    selected = state.range,
+                    onSelect = viewModel::setRange,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
         }
         item(key = "space-filters") { Spacer(Modifier.height(12.dp)) }
         item {
@@ -175,6 +216,7 @@ fun LogsScreen(
                         onClick = {
                             viewModel.setLevels(
                                 if (level in state.levels) state.levels - level else state.levels + level,
+                                reload = !savedOnly,
                             )
                         },
                     )
@@ -183,7 +225,7 @@ fun LogsScreen(
         }
         item(key = "space-results") { Spacer(Modifier.height(12.dp)) }
 
-        when (val result = state.result) {
+        if (savedOnly) savedLogItems(savedResult, onOpenEvent) else when (val result = state.result) {
             DataLoadState.Loading -> item {
                 LogsStateCard(loading = true, text = stringResource(R.string.data_loading))
             }
@@ -287,7 +329,7 @@ fun LogsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     service = serviceDraft.trim()
-                    viewModel.search(query, service)
+                    search()
                     serviceDialog = false
                 }) {
                     Text(stringResource(R.string.logs_service_apply))
@@ -297,7 +339,7 @@ fun LogsScreen(
                 TextButton(onClick = {
                     service = ""
                     serviceDraft = ""
-                    viewModel.search(query, service)
+                    search()
                     serviceDialog = false
                 }) {
                     Text(stringResource(R.string.logs_service_all_action))
@@ -469,7 +511,7 @@ private fun SummaryChart(buckets: List<SummaryBucket>, levels: List<LogLevel>, c
 }
 
 @Composable
-private fun LogsStateCard(
+internal fun LogsStateCard(
     text: String,
     loading: Boolean = false,
     actionText: String? = null,

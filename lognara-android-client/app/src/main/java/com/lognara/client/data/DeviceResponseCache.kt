@@ -99,6 +99,21 @@ class DeviceResponseCache(
         }
     }
 
+    /** Читает снимки по одному, чтобы не держать кеш в памяти и не блокировать запись надолго. */
+    internal suspend fun searchLogs(session: DeviceSession, filter: SavedLogFilter): SavedLogResult {
+        val limits = limits()
+        val scope = sessionKey(session)
+        val search = SavedLogSearch(filter)
+        val names = onDisk {
+            files().filter { it.name.startsWith(currentPrefix(scope)) }.sortedByDescending(File::lastModified).map(File::getName)
+        }
+        names.orEmpty().forEach { name ->
+            val snapshot = onDisk { if (activeSession == scope) readFile(File(directory, name), limits) else null }
+            if (snapshot != null) withContext(Dispatchers.Default) { search.add(snapshot) }
+        }
+        return search.result()
+    }
+
     /** Удаляет снимки, но оставляет сессию активной. */
     suspend fun clear() {
         onDisk {

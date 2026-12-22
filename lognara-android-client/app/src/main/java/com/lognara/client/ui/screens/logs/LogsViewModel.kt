@@ -105,10 +105,10 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         load()
     }
 
-    fun setLevels(levels: Set<LogLevel>) {
+    fun setLevels(levels: Set<LogLevel>, reload: Boolean = true) {
         if (_state.value.levels == levels) return
         _state.value = _state.value.copy(levels = levels)
-        load()
+        if (reload) load()
     }
 
     fun search(query: String, service: String) {
@@ -116,7 +116,15 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         load()
     }
 
+    /** Возврат из поиска по сохранённым: загружает данные, только если фильтры за это время изменились. */
+    fun applySearch(query: String, service: String) {
+        _state.value = _state.value.copy(query = query, service = service)
+        if (currentQuery() != loadedQuery) load()
+    }
+
     fun reload() = load()
+
+    private fun currentQuery() = with(_state.value) { LogsQuery(range, service.trim(), query.trim(), levels) }
 
     fun loadNextPage() {
         val current = _state.value
@@ -163,7 +171,7 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
     private fun load() {
         loadJob?.cancel()
         pagingJob?.cancel()
-        val query = with(_state.value) { LogsQuery(range, service.trim(), query.trim(), levels) }
+        val query = currentQuery()
         val sameRequest = query == loadedQuery
         loadedQuery = query
         if (_state.value.levels.isEmpty()) {
