@@ -474,7 +474,7 @@ pub fn ingest_router(journal: Arc<Journal>) -> Router {
     Router::new()
         .merge(ingest)
         .merge(queries)
-        .route("/health/live", get(|| async { StatusCode::OK }))
+        .route("/health/live", get(ready))
         .route("/health/ready", get(ready))
         .with_state(journal)
 }

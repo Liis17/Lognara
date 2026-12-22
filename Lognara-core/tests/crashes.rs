@@ -299,3 +299,34 @@ async fn crashes_in_rollup_builds_leave_one_registered_rollup_after_restart() {
         }
     }
 }
+
+#[tokio::test]
+async fn reliability_fatal_catalog_error_exits_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut process = start(dir.path(), None).await;
+    rusqlite::Connection::open(dir.path().join("catalog.sqlite")).unwrap()
+        .execute_batch("CREATE TRIGGER reject_segment BEFORE INSERT ON segments BEGIN SELECT RAISE(FAIL,'catalog error'); END;").unwrap();
+    let body = batch("2026-10-13T15:14:00.4480321Z");
+    assert_eq!(
+        send(&Client::new(), &process.url, &body)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = process.child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "core remained alive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rusqlite::Connection::open(dir.path().join("catalog.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_segment")
+        .unwrap();
+    let restarted = start(dir.path(), None).await;
+    assert_eq!(count(&Client::new(), &restarted.url).await, 5);
+}
