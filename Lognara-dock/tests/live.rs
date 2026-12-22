@@ -141,6 +141,63 @@ async fn streams_new_and_late_events_once() {
 }
 
 #[tokio::test]
+async fn heavy_events_are_read_in_smaller_pages_without_loss() {
+    let (core, url) = fake_core().await;
+    core.page_budget.store(10, Ordering::SeqCst);
+    let sized = |index: usize, size: u64| {
+        let mut event = event(&format!("e{index:02}"), "2026-10-13T10:00:00Z");
+        event["attributes"]["size"] = json!(size);
+        event
+    };
+    // По убыванию времени; одно событие больше всего бюджета страницы.
+    *core.events.lock().unwrap() = (0..30)
+        .rev()
+        .map(|index| sized(index, if index == 12 { 100 } else { 4 }))
+        .collect();
+    let t = start_with_core(&url).await;
+    let session = login(&t, "liis", "password").await.session();
+    let mut stream = open_stream(&t, &session).await;
+    assert!(stream.next_logs().await.is_empty());
+    let expected: Vec<String> = (0..30).map(|index| format!("e{index:02}")).collect();
+    assert_eq!(stream.next_logs().await, expected);
+
+    core.events.lock().unwrap().insert(0, sized(30, 4));
+    assert_eq!(stream.next_logs().await, ["e30"]);
+}
+
+#[tokio::test]
+async fn different_events_with_the_same_id_are_shown_once_each() {
+    let (core, url) = fake_core().await;
+    let with_message = |message: &str, ingested_at: &str| {
+        let mut event = event("same", "2026-10-13T10:00:00Z");
+        event["message"] = json!(message);
+        event["ingested_at"] = json!(ingested_at);
+        event
+    };
+    core.events
+        .lock()
+        .unwrap()
+        .push(with_message("one", "2026-10-13T10:00:01Z"));
+    let t = start_with_core(&url).await;
+    let session = login(&t, "liis", "password").await.session();
+    let mut stream = open_stream(&t, &session).await;
+    assert!(stream.next_logs().await.is_empty());
+    assert_eq!(stream.next().await.1[0]["message"], "one");
+
+    // Повторная доставка того же события отличается только временем приёма.
+    core.events.lock().unwrap().splice(
+        0..0,
+        [
+            with_message("two", "2026-10-13T10:00:02Z"),
+            with_message("one", "2026-10-13T10:00:03Z"),
+        ],
+    );
+    let (_, data) = stream.next().await;
+    assert_eq!(data.as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(data[0]["message"], "two");
+}
+
+#[tokio::test]
 async fn reports_core_errors_and_recovery() {
     let (core, url) = fake_core().await;
     core.failing.store(true, Ordering::SeqCst);

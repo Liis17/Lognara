@@ -80,6 +80,13 @@ test("live snapshots deduplicate separately and the pause buffer retains the new
   assert.deepEqual(prependLive([], [older, older]).rows, [older]);
 });
 
+test("live keeps different events that share a client id and ignores repeated delivery", () => {
+  const first = event({ message: "one" });
+  const second = event({ message: "two" });
+  assert.deepEqual(prependLive([first], [second]).rows, [second, first]);
+  assert.deepEqual(prependLive([first], [event({ message: "one", ingested_at: "2026-10-14T12:05:00Z" })]).rows.length, 1);
+});
+
 test("context pins ±5 minutes and exact source fields without importing event severity", () => {
   const source = event({ server: 'host "one"', service_instance: null });
   assert.deepEqual(parseQuery(sourceQuery(source)), { filters: {

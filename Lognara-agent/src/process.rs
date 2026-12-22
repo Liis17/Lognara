@@ -292,7 +292,7 @@ async fn save_frames(
             warn!(source = source.id, "invalid NDJSON preserved as text");
             *invalid_warning = Instant::now();
         }
-        let admission = tokio::time::timeout(Duration::from_millis(100), buffer.wait_source())
+        let admission = tokio::time::timeout(crate::ingest::SLOT_WAIT, buffer.wait_source())
             .await
             .unwrap_or(Err(lognara_spool::Error::Full));
         let result = if let Ok(admission) = admission {

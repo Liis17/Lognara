@@ -1,12 +1,13 @@
 //! Логи в реальном времени: общий опрос core и рассылка подписчикам через SSE.
 //!
 //! Core ищет только по времени события, поэтому каждый опрос смотрит окно
-//! `[now - lookback, now + 60s)` и отбрасывает уже показанные id. Так в ленту попадают и
-//! события, которые relay доставил с опозданием. Если в окне больше `BATCH_LIMIT` новых
-//! событий за опрос, лента покажет самые свежие из них.
+//! `[now - lookback, now + 60s)` и отбрасывает уже показанные события. Так в ленту попадают и
+//! события, которые relay доставил с опозданием. Если в окне больше `BATCH_LIMIT` событий,
+//! лента покажет самые свежие из них. Крупные события читаются страницами поменьше.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use crate::config::Config;
 use crate::core_client::CoreClient;
 use crate::session::{ApiCredential, ApiUser};
 
-/// Максимум `limit` в поиске core.
+/// Максимум `limit` в поиске core и событий за один опрос.
 const BATCH_LIMIT: usize = 1000;
 /// Столько последних событий получает новый подписчик.
 const RECENT: usize = 200;
@@ -55,8 +56,8 @@ struct LiveState {
     running: bool,
     /// Первый опрос заполняет ленту последними событиями, не считая всё окно новым.
     primed: bool,
-    /// id из окна и момент, когда их увидели.
-    seen: HashMap<String, Instant>,
+    /// Ключи событий из окна (`event_key`) и момент, когда их увидели.
+    seen: HashMap<u64, Instant>,
     /// Последние события по возрастанию времени.
     recent: VecDeque<Value>,
     core_error: Option<String>,
@@ -130,43 +131,50 @@ impl Live {
     }
 
     async fn poll_once(&self) {
-        let now = OffsetDateTime::now_utc();
-        let result = self
-            .core
-            .search(now - self.lookback, now + FUTURE_SKEW, BATCH_LIMIT)
-            .await;
-        let mut state = self.state.lock().unwrap();
-        let events = match result {
-            Ok(events) => events,
-            Err(err) => {
-                let message = err.to_string();
-                if state.core_error.as_ref() != Some(&message) {
-                    tracing::warn!("live polling failed: {message}");
-                    state.core_error = Some(message.clone());
-                    let _ = self.tx.send(Message::CoreError(message));
-                }
-                return;
-            }
-        };
-        if state.core_error.take().is_some() {
-            let _ = self.tx.send(Message::CoreOk);
-        }
-
         // Событие с меткой T выходит из окна не позже чем через lookback + skew после показа.
         let forget = self.lookback + FUTURE_SKEW + self.poll;
-        state.seen.retain(|_, seen| seen.elapsed() < forget);
-        let now = Instant::now();
-        let mut fresh: Vec<Value> = events
-            .into_iter()
-            .filter(|event| match event.get("id").and_then(Value::as_str) {
-                Some(id) => state.seen.insert(id.to_owned(), now).is_none(),
-                None => false,
-            })
-            .collect();
-        if !state.primed {
-            state.primed = true;
-            fresh.truncate(RECENT);
+        let retain = |_: &u64, seen: &mut Instant| seen.elapsed() < forget;
+        self.state.lock().unwrap().seen.retain(retain);
+
+        let now = OffsetDateTime::now_utc();
+        let (from, to) = (now - self.lookback, now + FUTURE_SKEW);
+        let mut fresh = Vec::new();
+        let mut left = BATCH_LIMIT;
+        let mut limit = BATCH_LIMIT;
+        let mut cursor: Option<String> = None;
+        let error = loop {
+            match self.core.search(from, to, limit, cursor.as_deref()).await {
+                Ok((events, next)) => {
+                    left = left.saturating_sub(events.len());
+                    self.keep_new(events, &mut fresh);
+                    if next.is_none() || left == 0 {
+                        break None;
+                    }
+                    cursor = next;
+                    limit = (limit * 2).min(left);
+                }
+                Err(err) if limit > 1 && err.is_memory_budget() => limit /= 2,
+                Err(err) => break Some(err.to_string()),
+            }
+        };
+
+        let mut state = self.state.lock().unwrap();
+        if let Some(message) = error {
+            if state.core_error.as_ref() != Some(&message) {
+                tracing::warn!("live polling failed: {message}");
+                state.core_error = Some(message.clone());
+                let _ = self.tx.send(Message::CoreError(message));
+            }
+            // Прочитанные страницы показываются сразу, остальные найдёт следующий опрос.
+            // Начальное заполнение повторяется целиком.
+            if !state.primed {
+                state.seen.clear();
+                return;
+            }
+        } else if state.core_error.take().is_some() {
+            let _ = self.tx.send(Message::CoreOk);
         }
+        state.primed = true;
         if fresh.is_empty() {
             return;
         }
@@ -176,6 +184,30 @@ impl Live {
         state.recent.drain(..excess);
         let _ = self.tx.send(Message::Events(Arc::new(fresh)));
     }
+
+    /// Добавляет в `fresh` ещё не показанные события страницы.
+    fn keep_new(&self, events: Vec<Value>, fresh: &mut Vec<Value>) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        fresh.extend(events.into_iter().filter(|event| {
+            event_key(event).is_some_and(|key| state.seen.insert(key, now).is_none())
+        }));
+        if !state.primed {
+            fresh.truncate(RECENT);
+        }
+    }
+}
+
+/// Хеш события без `ingested_at`. `id` может задать приложение, поэтому разные события
+/// с одним id различаются содержимым, а время приёма меняется при повторной доставке.
+fn event_key(event: &Value) -> Option<u64> {
+    let event = event.as_object()?;
+    event.get("id")?.as_str()?;
+    let mut hasher = DefaultHasher::new();
+    for field in event.iter().filter(|(name, _)| *name != "ingested_at") {
+        field.hash(&mut hasher);
+    }
+    Some(hasher.finish())
 }
 
 /// `GET /api/logs/stream`: SSE с событиями `logs`, `core_error`, `core_ok` и `lagged`.

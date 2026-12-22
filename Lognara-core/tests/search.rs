@@ -210,6 +210,40 @@ fn search_memory_budget_rejects_large_pages_in_arrow_and_parquet() {
     }
 }
 
+#[test]
+fn single_event_with_oversized_attributes_is_returned_without_them() {
+    for segment_rows in [2, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.segment_rows = segment_rows;
+        cfg.search_memory_bytes = 100_000;
+        let core = Core::open(cfg).unwrap();
+        let mut large = wire::decode(&batch(&["large", "small"]), 1 << 20).unwrap();
+        large.groups[0].events[0].attributes = [("blob".into(), "x".repeat(10_000).into())].into();
+        large.groups[0].events[1].attributes.clear();
+        core.journal
+            .accept(&zstd::encode_all(&rmp_serde::to_vec_named(&large).unwrap()[..], 3).unwrap())
+            .unwrap();
+        wait(&core, 2);
+        let mut req = request();
+        // Код и текст ошибки читает Dock, чтобы уменьшить страницу.
+        assert_eq!(
+            search(&core, req.clone(), true).unwrap_err().to_string(),
+            "search result exceeds memory budget; reduce page size"
+        );
+        req.limit = 1;
+        let first = search(&core, req.clone(), true).unwrap();
+        assert_eq!(first.events[0].message, "large");
+        assert_eq!(
+            serde_json::to_value(&first.events[0].attributes).unwrap(),
+            serde_json::json!({"lognara.attributes_omitted_bytes": 10_011})
+        );
+        req.cursor = first.next_cursor;
+        assert_eq!(search(&core, req, true).unwrap().events[0].message, "small");
+        core.shutdown().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn search_filters_and_json_events_include_resolved_node_identity() {
     use sha2::{Digest, Sha256};

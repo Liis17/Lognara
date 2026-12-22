@@ -30,6 +30,7 @@ pub struct Journal {
     pub(crate) catalog: Mutex<Catalog>,
     pub healthy: AtomicBool,
     pub stopping: AtomicBool,
+    pub(crate) body_slots: Arc<Semaphore>,
     pub ingest_slots: Arc<Semaphore>,
     pub ingest_waiters: Arc<Semaphore>,
     pub metrics: Arc<Metrics>,
@@ -69,7 +70,12 @@ impl Journal {
         let metrics = Arc::new(Metrics::default());
         metrics.wal_bytes.store(wal.bytes(), Ordering::Relaxed);
         let slots = (config.ingest_memory_bytes / config.ingest_request_bytes()).max(1);
+        // Сохраняем полный резерв каждого обработчика. Для дополнительных тел
+        // учитываем также копию при объединении фрагментов в to_bytes.
+        let spare = config.ingest_memory_bytes % config.ingest_request_bytes();
+        let bodies = slots + spare / config.max_body_bytes / 2;
         Ok(Arc::new(Self {
+            body_slots: Arc::new(Semaphore::new(bodies)),
             config,
             access,
             wal: Mutex::new(wal),

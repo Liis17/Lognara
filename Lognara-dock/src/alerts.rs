@@ -30,8 +30,13 @@ use crate::{
 
 const MAX_ENABLED: i64 = 100;
 const MAX_TRIGGERS: usize = 20;
-const ALERT_SEND_PASS_LIMIT: usize = 10;
-const ALERT_SEND_PASS_BUDGET: Duration = Duration::from_secs(30);
+/// Как часто проверяется очередь отправки.
+const ALERT_SEND_TICK: Duration = Duration::from_millis(500);
+/// Пауза между сообщениями: Telegram допускает около 30 в секунду на бота.
+const ALERT_SEND_PAUSE: Duration = Duration::from_millis(50);
+/// Пауза одного чата: Telegram допускает сообщение в секунду, в группе и канале 20 в минуту.
+const CHAT_INTERVAL_MS: i64 = 1_000;
+const GROUP_INTERVAL_MS: i64 = 3_000;
 const NO_DATA_LOSS_MS: i64 = 5 * 60 * 1000;
 pub(crate) const OUTBOX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const OUTBOX_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1668,7 +1673,7 @@ enum PassHealth {
     Unavailable,
 }
 
-/// Один последовательный проход по правилам и отправке durable outbox.
+/// Последовательные проходы по правилам; сообщения отправляет `deliver`.
 pub async fn watch(app: AppState) {
     let mut ticker = interval_at(
         Instant::now() + Duration::from_secs(60),
@@ -1690,6 +1695,27 @@ pub async fn watch(app: AppState) {
         }
 
         run_alert_pass(&app, global, alerts, &mut core_unavailable_since).await;
+    }
+}
+
+/// Отправка durable outbox отдельно от проверки правил: медленный Telegram её не задерживает.
+pub async fn deliver(app: AppState) {
+    let mut ticker = interval_at(Instant::now() + ALERT_SEND_TICK, ALERT_SEND_TICK);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last = Instant::now();
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = ticker.tick() => {}
+        }
+        // Полный проход пишет в SQLite: без готовых сообщений он нужен только для очистки.
+        if last.elapsed() < Duration::from_secs(60)
+            && !app.store.alert_delivery_due().await.unwrap_or(false)
+        {
+            continue;
+        }
+        send_pending(&app).await;
+        last = Instant::now();
     }
 }
 
@@ -1765,7 +1791,6 @@ async fn run_alert_pass(
                     AlertSeriesStatus::Unavailable | AlertSeriesStatus::Timeout
                 ) {
                     record_core_unavailable(app, core_unavailable_since).await;
-                    send_pending(app).await;
                     return;
                 }
             }
@@ -1864,7 +1889,6 @@ async fn run_alert_pass(
     }
     // Отдельный статус Core: старый Core без запроса логов не останавливает алерты метрик.
     crate::log_alerts::run_log_pass(app, global.revision).await;
-    send_pending(app).await;
 }
 
 async fn record_core_unavailable(app: &AppState, since: &mut Option<Instant>) {
@@ -2108,6 +2132,20 @@ impl Store {
         .await
     }
 
+    async fn alert_delivery_due(&self) -> Result<bool, StoreError> {
+        self.call(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metric_alert_deliveries
+                   WHERE status='pending' AND next_attempt_at<=?1)
+                 AND EXISTS(SELECT 1 FROM metric_alert_global
+                   WHERE singleton=1 AND enabled=1 AND send_paused=0 AND throttle_until<=?1)",
+                [now_ms()],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
     async fn next_alert_delivery(&self) -> Result<Option<PendingDelivery>, StoreError> {
         self.call(|conn| {
             let tx = conn.transaction()?;
@@ -2137,6 +2175,10 @@ impl Store {
                  JOIN metric_alert_outbox o ON o.id=d.event_id
                  JOIN metric_alert_global g ON g.singleton=1
                  WHERE d.status='pending' AND d.next_attempt_at<=?1 AND o.expires_at>?1
+                   AND d.recipient_id NOT IN(
+                     SELECT recipient_id FROM metric_alert_deliveries
+                     WHERE status='sent' AND sent_at<=?1
+                       AND sent_at>?1-CASE WHEN recipient_chat_id<0 THEN ?2 ELSE ?3 END)
                    AND ((o.alert_id IS NULL AND o.log_alert_id IS NULL) OR EXISTS(
                        SELECT 1 FROM metric_alerts a WHERE a.id=o.alert_id AND a.enabled=1
                          AND a.revision=o.alert_revision) OR EXISTS(
@@ -2150,7 +2192,7 @@ impl Store {
                        AND earlier.status IN ('pending','sending')
                        AND (eo.created_at<o.created_at OR (eo.created_at=o.created_at AND eo.id<o.id)))
                  ORDER BY o.created_at,o.id,d.recipient_id LIMIT 1",
-                [now],
+                [now, GROUP_INTERVAL_MS, CHAT_INTERVAL_MS],
                 |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
             ).optional()?;
             let Some((event_id, recipient_id, chat_id, message, parse_mode, reply_markup, token, attempts)) = row else {
@@ -2188,6 +2230,13 @@ impl Store {
         self.call(move |conn| {
             let tx = conn.transaction()?;
             let now = now_ms();
+            // Ограничение бота действует, даже если доставку успели отменить.
+            if let Err(TelegramFailure::RateLimited(wait)) = &result {
+                tx.execute(
+                    "UPDATE metric_alert_global SET throttle_until=max(throttle_until,?1) WHERE singleton=1",
+                    [now.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64)],
+                )?;
+            }
             let still_sending: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM metric_alert_deliveries
                  WHERE event_id=?1 AND recipient_id=?2 AND status='sending')",
@@ -2235,10 +2284,6 @@ impl Store {
                 Err(TelegramFailure::RateLimited(wait)) => {
                     let until = now.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
                     tx.execute(
-                        "UPDATE metric_alert_global SET throttle_until=max(throttle_until,?1) WHERE singleton=1",
-                        [until],
-                    )?;
-                    tx.execute(
                         "UPDATE metric_alert_deliveries SET status='pending',next_attempt_at=?3,last_error='rate_limited'
                          WHERE event_id=?1 AND recipient_id=?2 AND status='sending'",
                         params![delivery.event_id,delivery.recipient_id,until],
@@ -2261,34 +2306,24 @@ impl Store {
     }
 }
 
-pub(crate) async fn send_pending(app: &AppState) {
-    send_pending_bounded(app, ALERT_SEND_PASS_LIMIT, ALERT_SEND_PASS_BUDGET).await;
-}
-
-async fn send_pending_bounded(app: &AppState, limit: usize, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    for _ in 0..limit {
-        if app.shutdown.is_cancelled() || Instant::now() >= deadline {
-            return;
-        }
+/// Отправляет всё, что можно отправить сейчас: `next_alert_delivery` учитывает паузы чатов,
+/// backoff и общий `retry_after`.
+async fn send_pending(app: &AppState) {
+    loop {
         let delivery = match app.store.next_alert_delivery().await {
             Ok(Some(delivery)) => delivery,
             _ => return,
         };
         let result = tokio::select! {
             _ = app.shutdown.cancelled() => return,
-            result = tokio::time::timeout_at(
-                deadline,
-                app.telegram.send(
-                    &delivery.token,
-                    delivery.chat_id,
-                    &delivery.message,
-                    delivery.parse_mode.as_deref(),
-                    delivery.reply_markup.as_deref(),
-                ),
-            ) => result.unwrap_or(Err(TelegramFailure::Transient)),
+            result = app.telegram.send(
+                &delivery.token,
+                delivery.chat_id,
+                &delivery.message,
+                delivery.parse_mode.as_deref(),
+                delivery.reply_markup.as_deref(),
+            ) => result,
         };
-        let deadline_reached = Instant::now() >= deadline;
         if app
             .store
             .finish_alert_delivery(delivery, result)
@@ -2297,9 +2332,7 @@ async fn send_pending_bounded(app: &AppState, limit: usize, budget: Duration) {
         {
             return;
         }
-        if deadline_reached {
-            return;
-        }
+        tokio::time::sleep(ALERT_SEND_PAUSE).await;
     }
 }
 
@@ -4326,6 +4359,15 @@ mod tests {
             .unwrap();
         assert_eq!(deliveries, 4);
 
+        // Пауза чата между сообщениями проверяется отдельным тестом.
+        let skip_chat_pause = || {
+            store.call(|conn| {
+                conn.execute(
+                    "UPDATE metric_alert_deliveries SET sent_at=sent_at-1000 WHERE status='sent'",
+                    [],
+                )
+            })
+        };
         let first = store.next_alert_delivery().await.unwrap().unwrap();
         assert!(
             recipients
@@ -4337,6 +4379,7 @@ mod tests {
         assert_ne!(first.recipient_id, next.recipient_id);
         let second_recipient_id = next.recipient_id.clone();
         store.finish_alert_delivery(next, Ok(())).await.unwrap();
+        skip_chat_pause().await.unwrap();
         let recovery_for_second = store.next_alert_delivery().await.unwrap().unwrap();
         assert_ne!(first.event_id, recovery_for_second.event_id);
         assert_eq!(second_recipient_id, recovery_for_second.recipient_id);
@@ -4348,6 +4391,7 @@ mod tests {
             .finish_alert_delivery(first.clone(), Ok(()))
             .await
             .unwrap();
+        skip_chat_pause().await.unwrap();
         let recovery_for_first = store.next_alert_delivery().await.unwrap().unwrap();
         assert_ne!(first.event_id, recovery_for_first.event_id);
         assert_eq!(first.recipient_id, recovery_for_first.recipient_id);
@@ -4867,7 +4911,6 @@ mod tests {
     struct MockTelegram {
         replies: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
         requests: Arc<Mutex<Vec<(String, Value)>>>,
-        send_delay: Arc<Mutex<Duration>>,
     }
 
     async fn get_me(
@@ -4889,10 +4932,6 @@ mod tests {
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         mock.requests.lock().unwrap().push((token.clone(), body));
-        let delay = *mock.send_delay.lock().unwrap();
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
         mock.replies
             .lock()
             .unwrap()
@@ -5203,7 +5242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_stops_at_first_core_outage_and_sends_pending_outbox() {
+    async fn worker_stops_at_first_core_outage_and_outbox_is_sent_separately() {
         let core_mock = MockCore {
             requests: Arc::new(AtomicUsize::new(0)),
         };
@@ -5244,6 +5283,8 @@ mod tests {
             app.store.alert_settings().await.unwrap().core_status,
             "unavailable"
         );
+        assert!(telegram_mock.requests.lock().unwrap().is_empty());
+        send_pending(&app).await;
         assert_eq!(telegram_mock.requests.lock().unwrap().len(), 1);
         let sent: i64 = app
             .store
@@ -5262,56 +5303,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivery_pass_is_limited_by_count_and_deadline() {
+    async fn delivery_drains_the_queue_but_paces_each_chat_and_honours_retry_after() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(directory.path(), "http://127.0.0.1:1/");
         let mock = MockTelegram::default();
         let telegram_server = install_mock_telegram(&mut app, mock.clone()).await;
-        let (alert, _) = configured_alert_store(&app.store, "normal", 3).await;
+        let (alert, _) = configured_alert_store(&app.store, "normal", 12).await;
         let global = app.store.alert_global().await.unwrap();
-        app.store
-            .commit_alert_evaluation(
+        let url = Url::parse("https://dock.example/").unwrap();
+        let evaluate = |minutes: i64, count: u64| {
+            let as_of = now_ms() + minutes * 60_000;
+            app.store.commit_alert_evaluation(
                 global.revision,
-                alert,
-                reply(now_ms() + 60_000, Some(now_ms() + 59_000), 2),
-                Url::parse("https://dock.example/").unwrap(),
+                alert.clone(),
+                reply(as_of, Some(as_of - 1_000), count),
+                url.clone(),
+            )
+        };
+        let sent = || mock.requests.lock().unwrap().len();
+        let sql =
+            |statement: &'static str| app.store.call(move |conn| conn.execute_batch(statement));
+
+        // 429 останавливает отправку всем получателям.
+        evaluate(1, 2).await.unwrap();
+        mock.replies.lock().unwrap().push_back((
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"ok":false,"error_code":429,"parameters":{"retry_after":60}}),
+        ));
+        send_pending(&app).await;
+        send_pending(&app).await;
+        assert_eq!(sent(), 1);
+
+        // После паузы очередь уходит целиком за один проход.
+        sql("UPDATE metric_alert_global SET throttle_until=0;
+             UPDATE metric_alert_deliveries SET next_attempt_at=0;")
+        .await
+        .unwrap();
+        send_pending(&app).await;
+        assert_eq!(sent(), 13);
+
+        // Второе сообщение ждёт паузу своего чата; у групп (отрицательный id) она длиннее.
+        evaluate(2, 0).await.unwrap();
+        sql("UPDATE metric_alert_recipients SET chat_id=-chat_id WHERE chat_id>=1006;
+             UPDATE metric_alert_deliveries SET recipient_chat_id=-recipient_chat_id
+             WHERE recipient_chat_id>=1006;
+             UPDATE metric_alert_deliveries SET sent_at=(SELECT max(sent_at) FROM metric_alert_deliveries)
+             WHERE status='sent';")
+        .await
+        .unwrap();
+        send_pending(&app).await;
+        assert_eq!(sent(), 13);
+        sql("UPDATE metric_alert_deliveries SET sent_at=sent_at-1000 WHERE status='sent'")
+            .await
+            .unwrap();
+        send_pending(&app).await;
+        assert_eq!(sent(), 19);
+        sql("UPDATE metric_alert_deliveries SET sent_at=sent_at-3000 WHERE status='sent'")
+            .await
+            .unwrap();
+        send_pending(&app).await;
+        assert_eq!(sent(), 25);
+
+        // retry_after действует, даже если доставку отменили во время отправки.
+        evaluate(3, 2).await.unwrap();
+        sql("UPDATE metric_alert_deliveries SET sent_at=sent_at-3000 WHERE status='sent'")
+            .await
+            .unwrap();
+        assert!(app.store.alert_delivery_due().await.unwrap());
+        let delivery = app.store.next_alert_delivery().await.unwrap().unwrap();
+        sql("UPDATE metric_alert_deliveries SET status='cancelled' WHERE status='sending'")
+            .await
+            .unwrap();
+        app.store
+            .finish_alert_delivery(
+                delivery,
+                Err(TelegramFailure::RateLimited(Duration::from_secs(60))),
             )
             .await
             .unwrap();
-
-        send_pending_bounded(&app, 2, Duration::from_secs(5)).await;
-        assert_eq!(mock.requests.lock().unwrap().len(), 2);
-        let pending: i64 = app
-            .store
-            .call(|conn| {
-                conn.query_row(
-                    "SELECT count(*) FROM metric_alert_deliveries WHERE status='pending'",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(pending, 1);
-
-        *mock.send_delay.lock().unwrap() = Duration::from_secs(1);
-        let started = Instant::now();
-        send_pending_bounded(&app, 10, Duration::from_millis(50)).await;
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(mock.requests.lock().unwrap().len(), 3);
-        let (status, attempts): (String, i64) = app
-            .store
-            .call(|conn| {
-                conn.query_row(
-                    "SELECT status,attempts FROM metric_alert_deliveries WHERE status='pending'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(status, "pending");
-        assert_eq!(attempts, 1);
+        assert!(!app.store.alert_delivery_due().await.unwrap());
+        assert!(app.store.next_alert_delivery().await.unwrap().is_none());
         telegram_server.abort();
     }
 

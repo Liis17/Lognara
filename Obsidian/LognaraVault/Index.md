@@ -67,7 +67,7 @@ Lognara — система сбора логов: агент в контейне
 | [[Repository/RootFiles]] | Корневые файлы | README, `.env.example`, лицензия и конфигурация исключений. |
 | [[Repository/CI]] | GitHub Actions | Проверки PR в dev, guard продвижения dev → master и полные ручные проверки. |
 | [[Repository/Images]] | Docker и registry | Сборка core/relay/dock в dev, продвижение manifests по digest в master, независимые стабильные версии и поставка agent. |
-| [[Repository/LocalExample]] | Локальный Docker-стенд | Python HTTP-сервер на 8881 с агентом в контейнере, отдельные relay/core, постоянные volumes и проверка доставки. |
+| [[Repository/LocalExample]] | Пример развёртывания | Compose для core и dock из готовых образов, папки данных, токены и пример nginx. |
 | [[Repository/Audit]] | Аудит приложений | Исторический отчёт по agent, relay и core для коммита `acddb94`: 27 замечаний по приоритетам и типам, результаты и ограничения проверки. |
 
 ## Правила обновления базы знаний

@@ -15,9 +15,11 @@ use tantivy::{
 
 use crate::{
     index,
-    model::LogEvent,
-    query::{self, Filters, PreparedFilter, PreparedText, QueryError, TextQuery, check_deadline},
-    storage::Core,
+    model::{LogEvent, StoredEvent},
+    query::{
+        self, Filters, Hit, PreparedFilter, PreparedText, QueryError, TextQuery, check_deadline,
+    },
+    storage::{Core, Snapshot},
 };
 
 pub const MAX_RULES: usize = 100;
@@ -184,7 +186,7 @@ fn evaluate(
         }
         hits.sort_by_key(|hit| std::cmp::Reverse((hit.timestamp, hit.sequence)));
         hits.truncate(MAX_SAMPLES);
-        let samples = query::hydrate(
+        let samples = hydrate_samples(
             &snapshot,
             &hits,
             deadline,
@@ -201,4 +203,37 @@ fn evaluate(
         watermark,
         results,
     })
+}
+
+/// Слишком крупный пример не отменяет счётчики и остальные правила: примеры читаются по одному
+/// с равной долей бюджета, attributes заменяются отметкой, а не помещающееся событие пропускается.
+fn hydrate_samples(
+    snapshot: &Snapshot,
+    hits: &[Hit],
+    deadline: Instant,
+    budget: usize,
+) -> Result<Vec<StoredEvent>, QueryError> {
+    match query::hydrate(snapshot, hits, deadline, budget) {
+        Err(error) if error.is_memory_budget() => {}
+        result => return result,
+    }
+    let mut samples = Vec::with_capacity(hits.len());
+    for hit in hits {
+        match query::hydrate(
+            snapshot,
+            std::slice::from_ref(hit),
+            deadline,
+            budget / MAX_SAMPLES,
+        ) {
+            Ok(rows) => samples.extend(rows),
+            Err(error) if error.is_memory_budget() => {
+                tracing::warn!(
+                    sequence = hit.sequence,
+                    "oversized log alert sample skipped"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(samples)
 }

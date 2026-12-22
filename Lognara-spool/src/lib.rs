@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Error {
@@ -45,7 +46,29 @@ pub struct PendingBatch {
     pub entries: Vec<Entry>,
 }
 
+/// Счётчик живёт только в пределах отправки одного тела.
+#[derive(Default)]
+pub struct Rejections {
+    count: u8,
+    since: Option<Instant>,
+}
+
+impl Rejections {
+    /// `true`, если тело отвергнуто не меньше шести раз подряд и отказы длятся `after`:
+    /// короткая несовместимость при выкате не должна отправить в карантин всю очередь.
+    pub fn record(&mut self, status: u16, after: Duration) -> bool {
+        if !matches!(status, 400 | 413 | 422) {
+            *self = Self::default();
+            return false;
+        }
+        self.count = self.count.saturating_add(1);
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.count >= 6 && since.elapsed() >= after
+    }
+}
+
 pub struct Queue {
+    quarantined: usize,
     dir: PathBuf,
     files: VecDeque<Entry>,
     bytes: u64,
@@ -54,6 +77,8 @@ pub struct Queue {
     max_events: u64,
     max_entries: usize,
     next_seq: u64,
+    /// Файл уже удалён, но удаление ещё не синхронизировано с диском.
+    unsynced: Option<Entry>,
     // Каталог принадлежит одному процессу, в том числе во время восстановления.
     _lock: File,
 }
@@ -89,10 +114,25 @@ impl Queue {
             sync_dir(ancestor)?;
         }
         let mut files = Vec::new();
+        let mut quarantined = 0;
+        let mut retained = 0u64;
         for item in fs::read_dir(&dir)? {
             let item = item?;
             let path = item.path();
-            if path.extension().is_some_and(|ext| ext == "tmp") {
+            if item.file_name() == "quarantine" {
+                for file in fs::read_dir(&path)? {
+                    let file = file?;
+                    if file.file_name() == "body.tmp" {
+                        fs::remove_file(file.path())?;
+                        continue;
+                    }
+                    quarantined += 1;
+                    retained = retained
+                        .checked_add(file.metadata()?.len())
+                        .ok_or(Error::TooLarge)?;
+                }
+                sync_dir(&path)?;
+            } else if path.extension().is_some_and(|ext| ext == "tmp") {
                 remove(&path)?;
             } else if let Some((seq, events)) = parse_part(&path) {
                 files.push(Entry {
@@ -111,7 +151,9 @@ impl Queue {
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| invalid("invalid spool group"))?;
+                let mut empty = true;
                 for part in fs::read_dir(&path)? {
+                    empty = false;
                     let part = part?;
                     let part_path = part.path();
                     let (number, events) =
@@ -126,6 +168,10 @@ impl Queue {
                     if files.len() > max_entries {
                         return Err(Error::TooLarge);
                     }
+                }
+                // Остановка между удалением последней части и самого каталога.
+                if empty {
+                    fs::remove_dir(&path)?;
                 }
             }
             if files.len() > max_entries {
@@ -148,7 +194,7 @@ impl Queue {
                 .map(|n| n.max(persisted))
                 .ok_or_else(|| invalid("spool sequence overflow"))
         })?;
-        let bytes = files.iter().try_fold(0u64, |sum, entry| {
+        let bytes = files.iter().try_fold(retained, |sum, entry| {
             sum.checked_add(entry.size)
                 .ok_or_else(|| invalid("spool size overflow"))
         })?;
@@ -156,7 +202,12 @@ impl Queue {
             sum.checked_add(entry.events)
                 .ok_or_else(|| invalid("spool count overflow"))
         })?;
+        // Падение между публикацией в карантине и ACK оставляет одну копию сверх лимита.
+        if files.len() + quarantined > max_entries + 1 {
+            return Err(Error::TooLarge);
+        }
         let queue = Self {
+            quarantined,
             dir,
             files: files.into(),
             bytes,
@@ -165,6 +216,7 @@ impl Queue {
             max_events,
             max_entries,
             next_seq,
+            unsynced: None,
             _lock: lock,
         };
         atomic_file(&queue.dir, ".next", queue.next_seq.to_string().as_bytes())?;
@@ -188,7 +240,7 @@ impl Queue {
     pub fn available(&self) -> bool {
         self.bytes < self.max_bytes
             && self.events < self.max_events
-            && self.files.len() < self.max_entries
+            && self.files.len() + self.quarantined < self.max_entries
     }
 
     /// Все части публикуются одним rename; ошибка любой части отменяет всю группу.
@@ -219,7 +271,7 @@ impl Queue {
                 }
                 if bytes > self.max_bytes.saturating_sub(self.bytes)
                     || events > self.max_events.saturating_sub(self.events)
-                    || self.files.len() + entries.len() >= self.max_entries
+                    || self.files.len() + self.quarantined + entries.len() >= self.max_entries
                 {
                     return Err(Error::Full);
                 }
@@ -283,24 +335,78 @@ impl Queue {
         Ok(body)
     }
 
-    /// Вызывается только после downstream ACK. При ошибке файл не пропускается.
+    /// Сначала публикуем точные байты. До возврата Ok исходный префикс удалять нельзя.
+    /// Квота не проверяется: копия заменяет записи, которые удалит следующий ACK, а отказ
+    /// при полной очереди оставил бы её заблокированной навсегда. Новый приём квота ограничивает.
+    pub fn quarantine(&mut self, body: &[u8]) -> Result<PathBuf, Error> {
+        let entry = self.files.front().ok_or_else(|| invalid("empty spool"))?;
+        let dir = self.dir.join("quarantine");
+        let path = dir.join(format!("{}-{}.zst", entry.seq, entry.part));
+        fs::create_dir_all(&dir)?;
+        sync_dir(&self.dir)?;
+        if path.try_exists()? {
+            // После падения между публикацией и ACK проверяем копию без второго тела в RAM.
+            let mut file = File::open(&path)?;
+            let mut buf = [0; 8192];
+            if file.metadata()?.len() != body.len() as u64 {
+                return Err(invalid("quarantine size mismatch").into());
+            }
+            for chunk in body.chunks(buf.len()) {
+                file.read_exact(&mut buf[..chunk.len()])?;
+                if &buf[..chunk.len()] != chunk {
+                    return Err(invalid("quarantine body mismatch").into());
+                }
+            }
+        } else {
+            let tmp = dir.join("body.tmp");
+            let mut file = File::create(&tmp)?;
+            file.write_all(body)?;
+            file.sync_all()?;
+            fs::rename(tmp, &path)?;
+            self.quarantined += 1;
+            self.bytes += body.len() as u64;
+        }
+        sync_dir(&dir)?;
+        Ok(path)
+    }
+
+    /// После downstream ACK или durable-публикации в карантине. При ошибке удаления файл не пропускается;
+    /// ошибка fsync возвращается, а повтор ACK или следующий ACK завершает синхронизацию.
     pub fn ack(&mut self, entries: &[Entry]) -> Result<(), Error> {
         for expected in entries {
-            if self.files.front() != Some(expected) {
-                return Err(invalid("out of order spool ACK").into());
+            if self.unsynced.as_ref() != Some(expected) {
+                self.sync_removed()?;
+                if self.files.front() != Some(expected) {
+                    return Err(invalid("out of order spool ACK").into());
+                }
+                fs::remove_file(self.dir.join(&expected.path))?;
+                self.files.pop_front();
+                self.bytes -= expected.size;
+                self.events -= expected.events;
+                self.unsynced = Some(expected.clone());
             }
-            let path = self.dir.join(&expected.path);
-            fs::remove_file(&path)?;
-            let parent = path.parent().unwrap();
+            self.sync_removed()?;
+        }
+        Ok(())
+    }
+
+    /// Синхронизирует последнее удаление и убирает опустевший каталог группы.
+    pub fn sync_removed(&mut self) -> io::Result<()> {
+        let Some(entry) = &self.unsynced else {
+            return Ok(());
+        };
+        let path = self.dir.join(&entry.path);
+        let parent = path.parent().unwrap();
+        if parent.exists() {
             sync_dir(parent)?;
-            self.files.pop_front();
-            self.bytes -= expected.size;
-            self.events -= expected.events;
             if parent != self.dir && fs::read_dir(parent)?.next().is_none() {
                 fs::remove_dir(parent)?;
-                sync_dir(&self.dir)?;
             }
         }
+        if !parent.exists() {
+            sync_dir(&self.dir)?;
+        }
+        self.unsynced = None;
         Ok(())
     }
 
@@ -427,6 +533,47 @@ fn parse_part(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_needs_consecutive_rejections_for_the_whole_period() {
+        let mut rejected = Rejections::default();
+        for _ in 0..5 {
+            assert!(!rejected.record(400, Duration::ZERO));
+        }
+        assert!(!rejected.record(503, Duration::ZERO));
+        for _ in 0..5 {
+            assert!(!rejected.record(413, Duration::ZERO));
+        }
+        assert!(!rejected.record(413, Duration::from_secs(300)));
+        assert!(rejected.record(413, Duration::ZERO));
+    }
+
+    #[test]
+    fn quarantine_restart_before_ack_keeps_both_copies_and_charges_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        // Очередь заполнена и по байтам, и по числу файлов: карантин всё равно её разгружает.
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 2).unwrap();
+        q.append_group([Ok((b"first".to_vec(), 1))]).unwrap();
+        assert!(!q.available());
+        let path = q.quarantine(b"wire").unwrap();
+        drop(q);
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"wire");
+        assert_eq!(q.quarantine(b"wire").unwrap(), path);
+        assert!(!q.available());
+        let entry = q.entries()[0].clone();
+        assert_eq!(q.read(&entry, 5).unwrap(), b"first");
+        q.ack(&[entry]).unwrap();
+        assert!(!q.available());
+        drop(q);
+        let mut q = Queue::open_limited(dir.path(), 5, 10, 3).unwrap();
+        assert!(matches!(
+            q.append_group([Ok((vec![0; 2], 1))]),
+            Err(Error::Full)
+        ));
+        q.append_group([Ok((vec![0; 1], 1))]).unwrap();
+        assert!(!q.available());
+    }
 
     #[test]
     fn quota_rejection_retains_confirmed_data_after_reopen() {
@@ -604,6 +751,9 @@ mod tests {
             queue
                 .append_group([Ok((b"durable-before-response".to_vec(), 1))])
                 .unwrap();
+            if phase == "after-quarantine" {
+                queue.quarantine(b"exact-wire").unwrap();
+            }
             fs::write(dir.join("ready"), b"ready").unwrap();
             loop {
                 std::thread::park();
@@ -613,7 +763,7 @@ mod tests {
 
     #[test]
     fn sigkill_before_publication_and_after_commit_recovers_atomic_groups() {
-        for phase in ["before-publication", "after-commit"] {
+        for phase in ["before-publication", "after-commit", "after-quarantine"] {
             let dir = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "tests::crash_worker", "--nocapture"])
@@ -637,6 +787,12 @@ mod tests {
             if phase == "before-publication" {
                 assert!(queue.entries().is_empty());
             } else {
+                if phase == "after-quarantine" {
+                    assert_eq!(
+                        fs::read(dir.path().join("quarantine/0-0.zst")).unwrap(),
+                        b"exact-wire"
+                    );
+                }
                 assert_eq!(
                     queue.read(&queue.entries()[0], 100).unwrap(),
                     b"durable-before-response"
@@ -665,6 +821,46 @@ mod tests {
         .unwrap();
         assert!(matches!(queue.ack(&[entry]), Err(Error::Io(_))));
         assert_eq!(queue.events(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failed_directory_sync_does_not_break_later_acks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(dir.path(), 100, 100).unwrap();
+        queue.append_group([Ok((b"one".to_vec(), 1))]).unwrap();
+        queue.append_group([Ok((b"two".to_vec(), 1))]).unwrap();
+        let entry = queue.entries()[0].clone();
+        let file = queue.dir.join(&entry.path);
+        let group = file.parent().unwrap().to_owned();
+        // Без права чтения файл удаляется, но каталог нельзя открыть для fsync.
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o300)).unwrap();
+        if File::open(&group).is_ok() {
+            return; // root не ограничен правами
+        }
+        assert!(matches!(
+            queue.ack(std::slice::from_ref(&entry)),
+            Err(Error::Io(_))
+        ));
+        assert!(!file.exists());
+        // Удалённый файл больше не читается: очередь продолжается со следующего.
+        assert_eq!(queue.read(&queue.entries()[0], 100).unwrap(), b"two");
+        assert!(queue.ack(std::slice::from_ref(&entry)).is_err());
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o700)).unwrap();
+        queue.ack(&[entry]).unwrap();
+        assert!(!group.exists());
+        let next = queue.entries()[0].clone();
+        queue.ack(&[next]).unwrap();
+        assert_eq!(queue.events(), 0);
+    }
+    #[test]
+    fn empty_group_left_by_a_crash_is_removed_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("00000000000000000004.group");
+        fs::create_dir(&empty).unwrap();
+        let queue = Queue::open(dir.path(), 100, 100).unwrap();
+        assert!(queue.entries().is_empty());
+        assert!(!empty.exists());
     }
     #[test]
     fn metadata_quota_is_enforced_without_losing_existing_files() {

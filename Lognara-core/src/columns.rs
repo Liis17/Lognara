@@ -360,8 +360,16 @@ pub fn stream_batches(path: &Path) -> Result<impl Iterator<Item = Result<RecordB
 /// row_ids строго возрастают; RowSelection пропускает ненужные row groups и страницы.
 pub fn read_rows(path: &Path, row_ids: &[usize]) -> Result<Vec<StoredEvent>> {
     let mut unlimited = usize::MAX;
-    read_rows_with_budget(path, row_ids, &mut unlimited)
+    read_rows_with_budget(path, row_ids, false, &mut unlimited)
 }
+
+/// Страница не помещается в бюджет. Текст передаётся в ответе: Dock по нему уменьшает страницу.
+#[derive(Debug, thiserror::Error)]
+#[error("search result exceeds memory budget; reduce page size")]
+pub struct MemoryBudget;
+
+/// Вместо attributes, которые не помещаются в бюджет: размер исходного JSON в байтах.
+const OMITTED_ATTRIBUTES: &str = "lognara.attributes_omitted_bytes";
 
 /// Бюджет включает модель и JSON-ответ. Проверка до разбора attributes в Value.
 pub fn charge_row(batch: &RecordBatch, row: usize, remaining: &mut usize) -> Result<()> {
@@ -376,15 +384,39 @@ pub fn charge_row(batch: &RecordBatch, row: usize, remaining: &mut usize) -> Res
             bytes = bytes.saturating_add(array.value(row).len().saturating_mul(factor));
         }
     }
-    *remaining = remaining
-        .checked_sub(bytes)
-        .ok_or_else(|| anyhow!("search result exceeds memory budget; reduce page size"))?;
+    *remaining = remaining.checked_sub(bytes).ok_or(MemoryBudget)?;
     Ok(())
+}
+
+/// Декодирует одну строку в пределах бюджета. С `omit_attributes` слишком большие attributes
+/// заменяются отметкой до разбора, иначе возвращается `MemoryBudget`.
+pub fn decode_row(
+    batch: &RecordBatch,
+    row: usize,
+    omit_attributes: bool,
+    remaining: &mut usize,
+) -> Result<Vec<StoredEvent>> {
+    let mut batch = batch.slice(row, 1);
+    if let Err(error) = charge_row(&batch, 0, remaining) {
+        if !omit_attributes {
+            return Err(error);
+        }
+        let index = batch.schema().index_of("attributes")?;
+        let size = column::<StringArray>(&batch, "attributes")?.value(0).len();
+        let mut arrays = batch.columns().to_vec();
+        arrays[index] = Arc::new(StringArray::from(vec![
+            serde_json::json!({ OMITTED_ATTRIBUTES: size }).to_string(),
+        ]));
+        batch = RecordBatch::try_new(batch.schema(), arrays)?;
+        charge_row(&batch, 0, remaining)?;
+    }
+    decode(&batch)
 }
 
 pub fn read_rows_with_budget(
     path: &Path,
     row_ids: &[usize],
+    omit_attributes: bool,
     remaining: &mut usize,
 ) -> Result<Vec<StoredEvent>> {
     if row_ids.is_empty() {
@@ -408,9 +440,7 @@ pub fn read_rows_with_budget(
         .with_batch_size(1)
         .build()?
     {
-        let batch = batch?;
-        charge_row(&batch, 0, remaining)?;
-        rows.extend(decode(&batch)?);
+        rows.extend(decode_row(&batch?, 0, omit_attributes, remaining)?);
     }
     ensure!(rows.len() == row_ids.len(), "Parquet row count mismatch");
     Ok(rows)

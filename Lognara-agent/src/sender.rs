@@ -18,6 +18,7 @@ pub struct Sender {
     url: Url,
     token: String,
     flush_interval: Duration,
+    quarantine_after: Duration,
     shutdown: CancellationToken,
     pending: Option<Pending>,
 }
@@ -32,6 +33,7 @@ impl Sender {
             url: config.relay_url.clone(),
             token: config.relay_token.clone(),
             flush_interval: config.flush_interval,
+            quarantine_after: config.quarantine_after,
             shutdown,
             pending: None,
         }
@@ -62,6 +64,7 @@ impl Sender {
         }
     }
     async fn flush(&mut self, partial: bool) {
+        let mut rejected = lognara_spool::Rejections::default();
         let mut backoff = Duration::from_millis(100);
         loop {
             if self.pending.is_none() {
@@ -75,6 +78,10 @@ impl Sender {
                 }
             }
             let Some(pending) = &self.pending else {
+                // Очередь пуста, неподтверждённых и нечитаемых данных нет: прежний сбой записи прошёл.
+                if self.buffer.len() == 0 {
+                    self.buffer.set_ready(true);
+                }
                 return;
             };
             let request = self
@@ -89,30 +96,48 @@ impl Sender {
                 result = request => result,
                 _ = self.shutdown.cancelled() => return,
             };
-            match response {
+            let finished = match response {
                 Ok(response) if response.status().is_success() => {
                     self.buffer.telemetry.delivered();
-                    let pending = self.pending.take().unwrap();
-                    if let Err(e) = self.buffer.ack_async(pending).await {
-                        self.buffer.set_ready(false);
-                        error!(error = %e, "agent spool ACK failed; delivery paused");
-                        return;
-                    }
-                    self.buffer.set_ready(true);
-                    backoff = Duration::from_millis(100);
-                    continue;
+                    true
                 }
                 Ok(response) => {
                     self.buffer.telemetry.failed();
-                    if response.status().is_client_error() {
-                        self.buffer.set_ready(false);
+                    let status = response.status();
+                    if rejected.record(status.as_u16(), self.quarantine_after) {
+                        match self.buffer.quarantine(pending.body.clone()).await {
+                            Ok(path) => {
+                                error!(file = %path.display(), %status, "batch quarantined after repeated rejection");
+                                true
+                            }
+                            Err(error) => {
+                                error!(%error, %status, "quarantine failed; retaining batch");
+                                false
+                            }
+                        }
+                    } else {
+                        warn!(%status, "batch rejected; exact bytes retained");
+                        false
                     }
-                    warn!(status = %response.status(), "relay rejected batch; exact bytes retained");
                 }
                 Err(e) => {
+                    rejected = Default::default();
                     self.buffer.telemetry.failed();
                     warn!(error = %e, "relay unavailable; exact bytes retained");
+                    false
                 }
+            };
+            if finished {
+                let pending = self.pending.take().unwrap();
+                if let Err(e) = self.buffer.ack_async(pending).await {
+                    self.buffer.set_ready(false);
+                    error!(error = %e, "agent spool ACK failed; delivery paused");
+                    return;
+                }
+                self.buffer.set_ready(true);
+                rejected = Default::default();
+                backoff = Duration::from_millis(100);
+                continue;
             }
             tokio::select! {
                 _ = time::sleep(backoff) => {},

@@ -53,6 +53,7 @@ pub struct Buffer {
     available: AtomicBool,
     ready: AtomicBool,
     changed: Notify,
+    pub(crate) http: Arc<Semaphore>,
     pub input: Arc<Semaphore>,
     pub models: Arc<Semaphore>,
     jobs: Arc<Semaphore>,
@@ -131,6 +132,7 @@ impl Buffer {
             available: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             changed: Notify::new(),
+            http: Arc::new(Semaphore::new(1)),
             input: Arc::new(Semaphore::new(1)),
             jobs: Arc::new(Semaphore::new(1)),
             telemetry: Telemetry::default(),
@@ -169,27 +171,7 @@ impl Buffer {
         self.config.max_record_bytes
     }
 
-    /// До чтения/разбора источника, в том же порядке, что и HTTP.
-    pub(crate) fn admit_source(&self) -> Result<SourceAdmission, Error> {
-        if !self.admitted() {
-            return Err(Error::Full);
-        }
-        let slot = self
-            .input
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Full)?;
-        let models = self
-            .models
-            .clone()
-            .try_acquire_many_owned(self.budget())
-            .map_err(|_| Error::Full)?;
-        Ok(SourceAdmission {
-            _slot: slot,
-            _models: models,
-        })
-    }
-
+    /// До чтения/разбора источника, в том же порядке для HTTP, файлов и потоков.
     pub(crate) async fn wait_source(&self) -> Result<SourceAdmission, Error> {
         if !self.admitted() {
             return Err(Error::Full);
@@ -206,7 +188,7 @@ impl Buffer {
         let models = self
             .models
             .clone()
-            .acquire_many_owned(self.budget())
+            .acquire_many_owned(self.budget() - crate::ingest::MAX_BODY as u32)
             .await
             .map_err(|_| Error::Full)?;
         Ok(SourceAdmission {
@@ -302,7 +284,9 @@ impl Buffer {
         partial: bool,
         permit: OwnedSemaphorePermit,
     ) -> Result<Option<Pending>, Error> {
-        let queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        // Несинхронизированный ACK остаётся ошибкой, пока fsync каталога не пройдёт.
+        queue.sync_removed()?;
         let body_limit = self.encoder.body_limit();
         if let Some(PendingBatch { body, entries }) = queue.pending(body_limit)? {
             if !entries.is_empty() {
@@ -425,6 +409,22 @@ impl Buffer {
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))?
+    }
+    pub(crate) async fn quarantine(
+        self: &Arc<Self>,
+        body: Bytes,
+    ) -> Result<std::path::PathBuf, Error> {
+        let permit = self.jobs.clone().acquire_owned().await.unwrap();
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut queue = state.queue.lock().unwrap();
+            let result = queue.quarantine(&body);
+            state.refresh(&queue);
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     pub async fn ack_async(self: &Arc<Self>, pending: Pending) -> Result<(), Error> {
         let job = self

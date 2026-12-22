@@ -149,10 +149,12 @@ impl Core {
         });
         let (requests, compactions) = std::sync::mpsc::channel();
         let mut worker = Materializer::recover(core.clone(), compactions)?;
+        worker.finish_deletions()?;
         while worker.next()? {}
         worker.publish()?;
         let handle = thread::Builder::new().name("lognara-segments".into()).spawn(move || {
-            let result = worker.run();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run()))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("segment worker panicked")));
             if let Err(error) = &result {
                 worker.core.journal.healthy.store(false, Ordering::Release);
                 tracing::error!(%error, "segment worker stopped; acknowledged data remains in WAL");
@@ -201,6 +203,10 @@ impl Core {
                 .join()
                 .map_err(|_| anyhow::anyhow!("segment worker panicked"))??;
         }
+        ensure!(
+            self.journal.healthy.load(Ordering::Acquire),
+            "journal failed"
+        );
         Ok(())
     }
 
@@ -319,18 +325,13 @@ impl Materializer {
         let root = core.journal.config.data_dir.join("segments");
         fs::create_dir_all(&root)?;
         let deleting = core.journal.catalog.lock().unwrap().segments("deleting")?;
-        for meta in deleting {
-            let path = core.journal.config.data_dir.join(&meta.path);
-            if path.exists() {
-                fs::remove_dir_all(&path)?;
-                sync_dir(path.parent().unwrap())?;
-            }
-            core.journal
-                .catalog
-                .lock()
-                .unwrap()
-                .finish_deleting(&meta.id)?;
-        }
+        let retired: Vec<_> = deleting
+            .into_iter()
+            .map(|meta| {
+                let path = core.journal.config.data_dir.join(&meta.path);
+                Arc::new(DiskSegment::new(meta, path))
+            })
+            .collect();
         for meta in core.journal.catalog.lock().unwrap().segments("ready")? {
             let path = core.journal.config.data_dir.join(&meta.path);
             ensure!(
@@ -350,7 +351,11 @@ impl Materializer {
         }
         // id слитого сегмента новее источников: порядок задаёт sequence, а не id.
         closed.sort_by_key(|segment| segment.meta.first_sequence);
-        let retained: HashSet<_> = closed.iter().map(|segment| segment.path.clone()).collect();
+        let retained: HashSet<_> = closed
+            .iter()
+            .chain(&retired)
+            .map(|segment| segment.path.clone())
+            .collect();
         for path in nested_directories(&root, 4)? {
             if !retained.contains(&path) {
                 fs::remove_dir_all(&path)?;
@@ -365,25 +370,24 @@ impl Materializer {
             .lock()
             .unwrap()
             .series_files("deleting")?;
-        for meta in deleting_series {
-            let path = core.journal.config.data_dir.join(&meta.path);
-            if path.exists() {
-                fs::remove_file(&path)?;
-                sync_dir(path.parent().unwrap())?;
-            }
-            core.journal
-                .catalog
-                .lock()
-                .unwrap()
-                .finish_deleting_series(&meta.id)?;
-        }
+        let retired_series: Vec<_> = deleting_series
+            .into_iter()
+            .map(|meta| {
+                let path = core.journal.config.data_dir.join(&meta.path);
+                Arc::new(SeriesFile { meta, path })
+            })
+            .collect();
         let mut series_files = vec![];
         for meta in core.journal.catalog.lock().unwrap().series_files("ready")? {
             let path = core.journal.config.data_dir.join(&meta.path);
             ensure!(path.is_file(), "missing durable series file {}", meta.id);
             series_files.push(Arc::new(SeriesFile { meta, path }));
         }
-        let registered: HashSet<_> = series_files.iter().map(|file| file.path.clone()).collect();
+        let registered: HashSet<_> = series_files
+            .iter()
+            .chain(&retired_series)
+            .map(|file| file.path.clone())
+            .collect();
         // Файлы лежат в каталогах дней, слитые по месяцам - прямо в каталоге месяца.
         let directories = nested_directories(&series_root, 2)?
             .into_iter()
@@ -421,8 +425,8 @@ impl Materializer {
             closed,
             series_files,
             active: None,
-            retired: vec![],
-            retired_series: vec![],
+            retired,
+            retired_series,
             position,
             watermark,
             generation: 0,
@@ -435,7 +439,12 @@ impl Materializer {
     }
 
     fn run(&mut self) -> Result<()> {
+        let mut failed_days = HashSet::new();
         loop {
+            ensure!(
+                self.core.journal.healthy.load(Ordering::Acquire),
+                "journal failed"
+            );
             let worked = self.next()?;
             if self.last_publish.elapsed() >= self.core.journal.config.refresh_interval {
                 self.publish()?;
@@ -456,7 +465,7 @@ impl Materializer {
                 .series_compact_quiet
                 .min(Duration::from_secs(60));
             if self.last_compaction.elapsed() >= compact_every {
-                self.compact()?;
+                self.compact(&mut failed_days)?;
                 self.last_compaction = Instant::now();
             }
             while let Ok(request) = self.compactions.try_recv() {
@@ -908,15 +917,15 @@ impl Materializer {
     }
 
     fn finish_deletions(&mut self) -> Result<()> {
-        let mut waiting = vec![];
-        for segment in self.retired.drain(..) {
-            if Arc::strong_count(&segment) != 1 {
-                waiting.push(segment);
+        for i in (0..self.retired.len()).rev() {
+            let segment = &self.retired[i];
+            if Arc::strong_count(segment) != 1 {
                 continue;
             }
             self.core.indexes.invalidate(&segment.path);
-            fs::remove_dir_all(&segment.path)?;
-            sync_dir(segment.path.parent().unwrap())?;
+            if !remove_retired(&segment.path, |path| fs::remove_dir_all(path)) {
+                continue;
+            }
             self.core
                 .journal
                 .catalog
@@ -928,21 +937,29 @@ impl Materializer {
                 .metrics
                 .deleted_segments
                 .fetch_add(1, Ordering::Relaxed);
+            self.retired.swap_remove(i);
         }
-        self.retired = waiting;
         self.finish_series_deletions()
     }
 
     /// Сливает файлы серий одного дня, если все они старше порога тишины; за проход один день.
     /// Прошедшие месяцы крупнее и сливаются в потоке lognara-compaction.
-    fn compact(&mut self) -> Result<()> {
+    fn compact(&mut self, failed: &mut HashSet<String>) -> Result<()> {
         let quiet = self.core.journal.config.series_compact_quiet.as_nanos() as i64;
         let cutoff = now_nanos().saturating_sub(quiet);
-        let Some((directory, sources)) = series_day_group(&self.series_files, cutoff)? else {
+        let Some((directory, sources)) = series_day_group(&self.series_files, cutoff, failed)?
+        else {
             return Ok(());
         };
-        let merged = write_series(&self.core, &directory, &sources, &|| false)?
-            .expect("day merge is not interrupted");
+        let merged = match write_series(&self.core, &directory, &sources, &|| false) {
+            Ok(Some(merged)) => merged,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, %directory, "skipping daily series merge until restart");
+                failed.insert(directory);
+                return Ok(());
+            }
+        };
         self.replace_series(merged, &sources)?;
         Ok(())
     }
@@ -1010,24 +1027,40 @@ impl Materializer {
 
     /// Удаляет исходные файлы серий без держателей снимка; остальные ждут в retired_series.
     fn finish_series_deletions(&mut self) -> Result<()> {
-        let mut waiting = vec![];
-        for file in self.retired_series.drain(..) {
-            if Arc::strong_count(&file) != 1 {
-                waiting.push(file);
+        for i in (0..self.retired_series.len()).rev() {
+            let file = &self.retired_series[i];
+            if Arc::strong_count(file) != 1 {
                 continue;
             }
-            fs::remove_file(&file.path)?;
-            sync_dir(file.path.parent().unwrap())?;
+            if !remove_retired(&file.path, |path| fs::remove_file(path)) {
+                continue;
+            }
             self.core
                 .journal
                 .catalog
                 .lock()
                 .unwrap()
                 .finish_deleting_series(&file.meta.id)?;
+            self.retired_series.swap_remove(i);
         }
-        self.retired_series = waiting;
         Ok(())
     }
+}
+
+// Повтор после неудачного fsync может застать уже удалённый файл.
+fn remove_retired(path: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> bool {
+    let result = match remove(path) {
+        Ok(()) => sync_dir(path.parent().unwrap()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sync_dir(path.parent().unwrap())
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, path = %path.display(), "deletion deferred until next retention pass");
+        return false;
+    }
+    true
 }
 
 fn estimated_bytes(row: &StoredEvent) -> usize {
@@ -1131,8 +1164,14 @@ fn oldest_ready(
 }
 
 /// Самый старый день для слияния файлов серий.
-fn series_day_group(files: &[Arc<SeriesFile>], cutoff: i64) -> Result<SeriesGroup> {
-    Ok(oldest_ready(series_directories(files)?.0, cutoff, |_| true))
+fn series_day_group(
+    files: &[Arc<SeriesFile>],
+    cutoff: i64,
+    failed: &HashSet<String>,
+) -> Result<SeriesGroup> {
+    Ok(oldest_ready(series_directories(files)?.0, cutoff, |day| {
+        !failed.contains(day)
+    }))
 }
 
 /// Самый старый прошедший месяц UTC для слияния в `metrics/YYYY/MM/<id>.parquet`.
@@ -1224,6 +1263,38 @@ mod tests {
             },
             path: path.into(),
         })
+    }
+
+    #[test]
+    fn reliability_background_failures_preserve_pending_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::from_lookup(|key| match key {
+            "LOGNARA_ADMIN_TOKEN" => Some("ingest".into()),
+            "LOGNARA_QUERY_TOKEN" => Some("query".into()),
+            _ => None,
+        })
+        .unwrap();
+        config.data_dir = dir.path().into();
+        config.disk_reserve_bytes = 1;
+        let core = Core::open(config).unwrap();
+        core.shutdown().unwrap();
+        let mut worker = Materializer::recover(core.clone(), std::sync::mpsc::channel().1).unwrap();
+        worker.series_files = vec![
+            file("metrics/2026/01/01/a", 0),
+            file("metrics/2026/01/01/b", 0),
+        ];
+        worker.run().unwrap();
+        assert_eq!(worker.series_files.len(), 2);
+        let path = dir.path().join("blocked");
+        fs::create_dir(&path).unwrap();
+        worker.retired_series.push(file(path.to_str().unwrap(), 0));
+        worker.run().unwrap();
+        assert_eq!(worker.retired_series.len(), 1);
+        fs::remove_dir(&path).unwrap();
+        worker.run().unwrap();
+        assert!(worker.retired_series.is_empty());
+        core.journal.healthy.store(false, Ordering::Release);
+        assert!(core.shutdown().is_err());
     }
 
     #[test]
@@ -1368,7 +1439,7 @@ mod tests {
             file("metrics/2026/10/01/d.parquet", 1),
         ];
         assert_eq!(
-            ids(series_day_group(&files, 10).unwrap()),
+            ids(series_day_group(&files, 10, &HashSet::new()).unwrap()),
             Some((
                 "metrics/2026/10/01".into(),
                 vec![
@@ -1387,7 +1458,11 @@ mod tests {
             file("metrics/2026/09/m.parquet", 1),
             file("metrics/2026/09/30/late.parquet", 20),
         ];
-        assert!(series_day_group(&files, 30).unwrap().is_none());
+        assert!(
+            series_day_group(&files, 30, &HashSet::new())
+                .unwrap()
+                .is_none()
+        );
         assert!(series_month_group(&files, 10, now).unwrap().is_none());
         assert_eq!(
             series_month_group(&files, 30, now)

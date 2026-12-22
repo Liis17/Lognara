@@ -181,6 +181,14 @@ pub enum CoreError {
     RenameUnsupported,
 }
 
+impl CoreError {
+    /// Страница поиска не помещается в бюджет памяти core; меньший `limit` может пройти.
+    pub fn is_memory_budget(&self) -> bool {
+        matches!(self, Self::Status { detail: Some(detail), .. }
+            if detail == "search result exceeds memory budget; reduce page size")
+    }
+}
+
 /// Успешный ответ core: статус и JSON-тело (`null`, если тела нет).
 pub type CoreReply = (StatusCode, Value);
 
@@ -216,17 +224,19 @@ impl CoreClient {
         }
     }
 
-    /// Самые свежие события `[from, to)`, по убыванию времени, как их отдаёт core.
+    /// Страница самых свежих событий `[from, to)` по убыванию времени и курсор следующей.
     pub async fn search(
         &self,
         from: OffsetDateTime,
         to: OffsetDateTime,
         limit: usize,
-    ) -> Result<Vec<Value>, CoreError> {
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>), CoreError> {
         let body = json!({
             "from": from.format(&Rfc3339).expect("RFC3339 time"),
             "to": to.format(&Rfc3339).expect("RFC3339 time"),
             "limit": limit,
+            "cursor": cursor,
         });
         let (_, mut reply) = self
             .call(
@@ -237,7 +247,9 @@ impl CoreClient {
             )
             .await?;
         match reply.get_mut("events").map(Value::take) {
-            Some(Value::Array(events)) => Ok(events),
+            Some(Value::Array(events)) => {
+                Ok((events, reply["next_cursor"].as_str().map(str::to_owned)))
+            }
             _ => Err(CoreError::Format),
         }
     }

@@ -437,6 +437,9 @@ pub async fn search(core: &Core, request: PatternRequest) -> Result<PatternRespo
         deadline,
         |row| {
             total_events += u64::from(row.timestamp >= window.filter.from);
+            if !state.complete && !state.known.contains_key(&row.identity.id) {
+                return Ok(());
+            }
             if !patterns.contains_key(&row.identity.id) {
                 bytes += 256;
             }
@@ -534,6 +537,9 @@ pub async fn details(
         request.interval_seconds,
     )?;
     let state = core.patterns.view()?;
+    if !state.complete && !state.known.contains_key(pattern_id) {
+        return Err(QueryError::NotFound);
+    }
     let config = &core.journal.config;
     let mut totals = Totals::default();
     let mut total_events = 0_u64;

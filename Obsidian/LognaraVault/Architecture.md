@@ -13,7 +13,7 @@ Parent: [[Index]]
 | .NET-клиент | `Lognara-dotnet/`: .NET 8+, Serilog 4.4 и Serilog.Sinks.Http 9.2.1; [[Agent/Serilog]]. Сборка и тесты на Ubuntu/Windows, публикация NuGet через OIDC в [[Repository/CI]]. |
 | Хранилище core | `Lognara-core/Cargo.toml`: DataFusion, Parquet с ZSTD, Tantivy, rusqlite, rand, а также regex (правила метрик, лимит размера выражения 1 MiB). Подробности в [[Core/LognaraCore]]. |
 | Лицензия | MIT, см. `LICENSE`. |
-| Локальный стенд | Docker Compose и Python 3.13 (стандартная библиотека без сторонних Python-пакетов) в `Example/`; сборка Rust-сервисов в Docker на Rust 1.94. Подробнее в [[Repository/LocalExample]]. |
+| Пример развёртывания | Docker Compose с готовыми образами core и dock и пример nginx в `Example/`. Подробнее в [[Repository/LocalExample]]. |
 
 ## Компоненты и сервисы
 
@@ -27,7 +27,7 @@ Parent: [[Index]]
 | [[Android/LognaraAndroidClient]] | `lognara-android-client/` | Мобильный клиент Dock: вход по одноразовому QR-коду, токен устройства в Android Keystore; разделы данных пока заглушки. |
 | [[Delivery/Spool]] | `Lognara-spool/` | Общая атомарная файловая очередь; оба процесса подтверждают приём только после durable commit. |
 | [[Agent/Serilog]] | `Lognara-dotnet/` | Библиотека `WriteTo.Lognara(...)` для HTTP-входа агента; очередь в памяти или на диске. |
-| [[Repository/LocalExample]] | `Example/` | Локальный Compose: Python-сервер на 8881 и agent в одном контейнере, relay, core и dock отдельно; веб-логи на localhost:7403. |
+| [[Repository/LocalExample]] | `Example/` | Пример Compose для core и dock из готовых образов за nginx; agent и relay подключаются отдельно. |
 
 Корневые файлы описаны в [[Repository/RootFiles]].
 
@@ -39,9 +39,7 @@ Parent: [[Index]]
 | `Lognara-hwagent/src/main.rs` | Точка входа хост-агента под systemd: `LOGNARA_CORE_URL`, `LOGNARA_HOST_TOKEN`, JSON `LOGNARA_HWAGENT_CONFIG`; unit и примеры в `Lognara-hwagent/packaging/` и `examples/`. |
 | `Lognara-relay/src/main.rs` | Точка входа relay. Параметры задаются переменными `LOGNARA_*`, spool хранится в `LOGNARA_SPOOL_DIR`. |
 | `Lognara-core/src/main.rs` | Точка входа core; отдельный crate, конфигурация `LOGNARA_*`. |
-| `Example/compose.yaml` | Запуск app, relay, core и dock на одной машине; dock-init создаёт тестовый вход, на хост публикуются localhost:8881, localhost:7402 и localhost:7403. |
-| `Example/entrypoint.py` | Запускает agent и Python-сервер внутри `app`, передаёт остановку обоим процессам. |
-| `Example/server.py` | Любой корректный HTTP-метод и путь; данные клиента в JSON/stdout и на локальный agent. |
+| `Example/docker-compose.yml` | Запуск core и dock из образов registry; на хост публикуются 127.0.0.1:7402 и 127.0.0.1:7403. |
 | `Lognara-dock/src/main.rs` | Точка входа веб-интерфейса; конфигурация `LOGNARA_DOCK_*`, порт `7403`, фронтенд из `LOGNARA_DOCK_WEB_DIR`. |
 | `lognara-android-client/app/src/main/java/com/lognara/client/MainActivity.kt` | Точка входа Android-клиента; адрес Dock приходит из QR-кода, своей конфигурации сервера нет. |
 | `README.md` | Обзор проекта: схема потока, Serilog-клиент, быстрый старт, токены, образы и фрагменты Compose, краткие метрики и API со ссылками на документацию компонентов и vault, статус. |
@@ -131,7 +129,7 @@ Query `GET /v1/status` считает текущее место filesystem, Parq
 
 Core запускается отдельно за TLS-прокси, приём использует персональные relay-токены; admin и query разделены. Query- и admin-токены использует [[Dock/LognaraDock]]: браузер получает логи и метрики только через dock и его сессии. SIGTERM/SIGINT дорабатывает WAL. HTTP API, эксплуатация и нагрузочный стенд документированы в `Lognara-core/README.md` и `Lognara-core/docs/`.
 
-В тестовом [[Repository/LocalExample]] core запускается без TLS-прокси в изолированной Compose-сети и публикует API только на `127.0.0.1:7402`. App публикует `127.0.0.1:8881`, dock — `127.0.0.1:7403` с origin `http://localhost:7403`; agent остаётся на localhost своего контейнера, relay наружу не публикуется. Admin/query-токены задаются в Compose, токены relay/агентов выдаются после регистрации в dock, отдельные volumes хранят обе очереди, core, htpasswd и сессии/passkey dock. Запрос → Python JSON/stdout → agent → relay → core → SSE dock, включая вход, проверяется `Example/smoke-test.py`.
+В примере [[Repository/LocalExample]] core и dock публикуют порты только на `127.0.0.1`, TLS завершает nginx; домен приёма пропускает только маршруты relay. Admin/query-токены задаются в `.env`, токены relay и агентов выдаются после регистрации в dock.
 
 Принятое, но не реализованное изменение хранилища: [[Design/LongTermStorage]] (хранение логов без удаления). Метрики из логов реализованы с суточными агрегатами (фоновый поток `lognara-rollups`) и без пересчёта истории; отличия от проекта в [[Design/Metrics]].
 

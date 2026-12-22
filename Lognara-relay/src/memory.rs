@@ -1,5 +1,6 @@
 //! Раздельные резервы приёма, накопленных моделей и отправки.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +32,8 @@ pub async fn run_blocking<T: Send + 'static>(
 }
 
 pub struct Resources {
+    // 128 KiB из runtime reserve. Один ключ всегда попадает под одну блокировку.
+    pub(crate) recent: [Mutex<VecDeque<crate::agents::Hash>>; 16],
     pub slots: Arc<Semaphore>,
     pub buffered: Arc<Pool>,
     pub model_limit: usize,
@@ -45,6 +48,7 @@ pub struct Resources {
 impl Resources {
     pub fn new(config: &Config) -> Arc<Self> {
         Arc::new(Self {
+            recent: std::array::from_fn(|_| Mutex::new(VecDeque::with_capacity(256))),
             slots: Arc::new(Semaphore::new(config.max_ingest_concurrency)),
             buffered: Pool::new(config.max_buffer_bytes),
             model_limit: config.max_model_bytes,

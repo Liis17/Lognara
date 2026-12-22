@@ -194,12 +194,25 @@ export function appendHistory(current: LogEvent[], page: LogEvent[]): LogEvent[]
   return [...current, ...page];
 }
 
+const liveKeys = new WeakMap<LogEvent, string>();
+
+/** id может задать приложение, поэтому события различаются содержимым; ingested_at меняется при повторной доставке. */
+export function liveKey(event: LogEvent): string {
+  let key = liveKeys.get(event);
+  if (key === undefined) {
+    key = JSON.stringify({ ...event, ingested_at: undefined });
+    liveKeys.set(event, key);
+  }
+  return key;
+}
+
 /** SSE отдаёт batch по возрастанию; новые поступления показываются сверху без Date-сортировки. */
 export function prependLive(current: LogEvent[], batch: LogEvent[], limit = MAX_LIVE_ROWS) {
   const seen = new Set<string>();
   const combined = [...batch].reverse().concat(current).filter((event) => {
-    if (seen.has(event.id)) return false;
-    seen.add(event.id);
+    const key = liveKey(event);
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
   return { rows: combined.slice(0, limit), trimmed: combined.length > limit };

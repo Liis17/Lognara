@@ -21,6 +21,7 @@ pub struct Sender {
     resources: Arc<Resources>,
     shutdown: CancellationToken,
     flush_interval: Duration,
+    quarantine_after: Duration,
     batch_size: usize,
     replay_limit: usize,
 }
@@ -47,6 +48,7 @@ impl Sender {
             resources,
             shutdown,
             flush_interval: config.flush_interval,
+            quarantine_after: config.quarantine_after,
             batch_size: config.batch_size,
             replay_limit: config.sender_bytes().unwrap() - CODEC_WORKSPACE,
         }
@@ -79,6 +81,8 @@ impl Sender {
     }
 
     async fn flush(&self) {
+        let mut rejected = lognara_spool::Rejections::default();
+        let mut backoff = Duration::from_millis(100);
         loop {
             let body = match self.spool.oldest_limited(self.replay_limit).await {
                 Ok(body) => body,
@@ -92,9 +96,30 @@ impl Sender {
             let Some(body) = body else {
                 return;
             };
-            if !self.core.deliver(body.into()).await {
-                return;
+            let body = Bytes::from(body);
+            let status = self.core.deliver(body.clone()).await;
+            if !status.is_some_and(|s| s.is_success()) {
+                let mut archived = false;
+                if rejected.record(status.map_or(0, |s| s.as_u16()), self.quarantine_after) {
+                    match self.spool.quarantine(body).await {
+                        Ok(path) => {
+                            error!(file = %path.display(), ?status, "batch quarantined after repeated rejection");
+                            archived = true;
+                        }
+                        Err(error) => error!(%error, ?status, "quarantine failed; retaining batch"),
+                    }
+                }
+                if !archived {
+                    if self.shutdown.is_cancelled() {
+                        return;
+                    }
+                    time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
             }
+            rejected = Default::default();
+            backoff = Duration::from_millis(100);
             if let Err(error) = self.spool.remove_oldest().await {
                 self.resources.set_ready(false);
                 error!(%error, "spool ACK failed; ingest paused");
@@ -111,17 +136,7 @@ struct Core {
     telemetry: Arc<Telemetry>,
 }
 impl Core {
-    async fn deliver(&self, body: Bytes) -> bool {
-        let delivered = self.send(body).await;
-        if delivered {
-            self.telemetry.delivered();
-        } else {
-            self.telemetry.failed();
-        }
-        delivered
-    }
-
-    async fn send(&self, body: Bytes) -> bool {
+    async fn deliver(&self, body: Bytes) -> Option<StatusCode> {
         match self
             .client
             .post(self.url.clone())
@@ -132,15 +147,20 @@ impl Core {
             .send()
             .await
         {
-            Ok(response) if response.status().is_success() => true,
+            Ok(response) if response.status().is_success() => {
+                self.telemetry.delivered();
+                Some(response.status())
+            }
             Ok(response) => {
                 let status: StatusCode = response.status();
                 warn!(%status, "core rejected batch; retained for retry");
-                false
+                self.telemetry.failed();
+                Some(status)
             }
             Err(error) => {
                 warn!(%error, "core unavailable; batch retained");
-                false
+                self.telemetry.failed();
+                None
             }
         }
     }

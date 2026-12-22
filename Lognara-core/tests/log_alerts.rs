@@ -66,6 +66,18 @@ fn batch(service: &str, events: &[(i64, LogLevel, &str)]) -> Vec<u8> {
     zstd::encode_all(&rmp_serde::to_vec_named(&batch).unwrap()[..], 3).unwrap()
 }
 
+/// Событие сервиса `host` с attributes или сообщением заданного размера.
+fn sized_event(message: String, attribute_bytes: usize) -> Vec<u8> {
+    let now = lognara_core::model::now_nanos();
+    let body = batch("host", &[(now, LogLevel::Info, &message)]);
+    let mut batch = lognara_core::wire::decode(&body, 1 << 20).unwrap();
+    batch.groups[0].events[0].attributes = HashMap::from([(
+        "blob".into(),
+        serde_json::Value::String("x".repeat(attribute_bytes)),
+    )]);
+    zstd::encode_all(&rmp_serde::to_vec_named(&batch).unwrap()[..], 3).unwrap()
+}
+
 async fn wait(core: &Core, sequence: u64) {
     let end = Instant::now() + Duration::from_secs(10);
     while core.snapshot().watermark < sequence {
@@ -213,4 +225,78 @@ async fn counts_only_matches_materialized_after_previous_watermark() {
         }
     }
     core.shutdown().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_samples_degrade_without_breaking_counts_or_other_rules() {
+    // Открытый сегмент читается из Arrow, закрытый из Parquet.
+    for segment_rows in [100, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.segment_rows = segment_rows;
+        config.search_memory_bytes = 1 << 20;
+        let core = Core::open(config).unwrap();
+        for body in [
+            sized_event("sudo command small".into(), 10),
+            sized_event("sudo command attributes".into(), 64 << 10),
+            sized_event(format!("sudo command {}", "x".repeat(200 << 10)), 10),
+            sized_event("other".into(), 10),
+        ] {
+            core.journal.accept(&body).unwrap();
+        }
+        wait(&core, 4).await;
+        let request = || AlertQueryRequest {
+            rules: vec![
+                rule(Some(0)),
+                AlertRule {
+                    id: "other".into(),
+                    filters: BTreeMap::new(),
+                    text: Some(TextQuery {
+                        query: "other".into(),
+                        mode: TextMode::All,
+                    }),
+                    after_sequence: Some(0),
+                },
+            ],
+        };
+        let reply = log_alerts::alert_query(core.clone(), request())
+            .await
+            .unwrap();
+        assert_eq!(reply.watermark, 4);
+        assert_eq!(reply.results[0].count, 3);
+        // Сообщение не помещается в бюджет само по себе, такой пример пропущен.
+        let samples: Vec<_> = reply.results[0]
+            .samples
+            .iter()
+            .map(|event| (event.message.as_str(), &event.attributes))
+            .collect();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].0, "sudo command attributes");
+        assert_eq!(
+            samples[0].1["lognara.attributes_omitted_bytes"],
+            (64 << 10) + 11
+        );
+        assert_eq!(samples[1].0, "sudo command small");
+        assert_eq!(samples[1].1["blob"], "xxxxxxxxxx");
+        assert_eq!(reply.results[1].count, 1);
+        assert_eq!(reply.results[1].samples[0].message, "other");
+
+        if segment_rows == 1 {
+            // Настоящая ошибка хранилища по-прежнему видна.
+            let mut files = vec![dir.path().to_path_buf()];
+            while let Some(path) = files.pop() {
+                if path.is_dir() {
+                    files.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+                } else if path.ends_with("logs.parquet") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            assert!(
+                log_alerts::alert_query(core.clone(), request())
+                    .await
+                    .is_err()
+            );
+        }
+        core.shutdown().unwrap();
+    }
 }

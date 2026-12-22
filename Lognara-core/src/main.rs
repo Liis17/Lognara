@@ -12,9 +12,17 @@ async fn main() -> anyhow::Result<()> {
     let core = tokio::task::spawn_blocking(move || Core::open(config)).await??;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, "core listening");
-    axum::serve(listener, api::router(core.clone()))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let server =
+        axum::serve(listener, api::router(core.clone())).with_graceful_shutdown(shutdown());
+    // A failed journal must stop even if a client keeps an HTTP request open.
+    tokio::select! {
+        result = server => result?,
+        _ = async {
+            while core.journal.ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        } => {}
+    }
     tokio::task::spawn_blocking(move || core.shutdown()).await??;
     Ok(())
 }
