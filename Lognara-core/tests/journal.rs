@@ -256,3 +256,24 @@ fn backpressure_never_acknowledges_unstored_data() {
         0
     );
 }
+
+#[tokio::test]
+async fn reliability_slow_body_does_not_block_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(config(dir.path())).unwrap();
+    let token = journal.access.create_relay("relay").unwrap().token;
+    let router = api::ingest_router(journal);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slow = Body::from_stream(futures::stream::once(async move {
+        tx.send(()).unwrap();
+        std::future::pending::<Result<bytes::Bytes, std::io::Error>>().await
+    }));
+    let task = tokio::spawn(router.clone().oneshot(request(&token, slow)));
+    rx.await.unwrap();
+    let response = router
+        .oneshot(request(&token, Body::from(FIXTURE)))
+        .await
+        .unwrap();
+    task.abort();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}

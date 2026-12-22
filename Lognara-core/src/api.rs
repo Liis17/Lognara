@@ -625,14 +625,13 @@ async fn ingest(
     if !journal.ready() {
         return unavailable();
     }
-    // Короткое ограниченное ожидание позволяет конкурентному повтору дождаться
-    // первой записи. Тела ожидающих запросов ещё не читаются в память приложения.
+    // Ограничиваем очередь до резервирования памяти тела.
     let Ok(_waiting) = journal.ingest_waiters.clone().try_acquire_owned() else {
         return unavailable();
     };
-    let Ok(Ok(permit)) = tokio::time::timeout(
+    let Ok(Ok(body_permit)) = tokio::time::timeout(
         Duration::from_secs(1),
-        journal.ingest_slots.clone().acquire_owned(),
+        journal.body_slots.clone().acquire_owned(),
     )
     .await
     else {
@@ -658,9 +657,17 @@ async fn ingest(
         }
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    let Ok(Ok(permit)) = tokio::time::timeout(
+        Duration::from_secs(1),
+        journal.ingest_slots.clone().acquire_owned(),
+    )
+    .await
+    else {
+        return unavailable();
+    };
     let worker = journal.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = (body_permit, permit);
         worker.accept_for_relay(&body, relay_id)
     })
     .await;
