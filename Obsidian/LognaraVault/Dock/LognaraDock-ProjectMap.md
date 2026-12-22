@@ -19,7 +19,7 @@ Lognara-dock/
     token_access.rs           права (логи, метрики, запись алертов) и скоуп узла MCP-токена
     oauth.rs                  OAuth metadata, restricted ChatGPT CIMD, PKCE, token/refresh endpoints
     mcp_access.rs             API страницы MCP-доступа, PAT и OAuth grants/consent
-    alerts.rs                 алерты метрик: общие настройки, правила, состояние и durable-доставка Telegram, `alerts::watch`
+    alerts.rs                 алерты метрик: общие настройки, правила, состояние и durable-доставка Telegram, `alerts::watch` (проверка правил) и `alerts::deliver` (отправка)
     log_alerts.rs             алерты на логи: правила запроса страницы Logs, проверка по watermark `sequence`
     version.rs                release_version: LOGNARA_RELEASE_VERSION или версия с коротким commit
     htpasswd.rs               разбор, кэш по stamp, verify, атомарная перезапись

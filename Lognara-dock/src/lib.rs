@@ -42,6 +42,7 @@ pub async fn run(
     let stop = app.shutdown.clone();
     tokio::spawn(issues::watch(app.clone()));
     tokio::spawn(alerts::watch(app.clone()));
+    tokio::spawn(alerts::deliver(app.clone()));
     axum::serve(listener, api::router(app))
         .with_graceful_shutdown(async move {
             shutdown.cancelled().await;
