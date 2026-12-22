@@ -149,9 +149,10 @@ impl Spool {
             let _permit = permit;
             let mut queue = state.queue.lock().unwrap();
             if let Some(entry) = queue.entries().front().cloned() {
-                queue.ack(&[entry])?;
+                let result = queue.ack(&[entry]);
+                state.refresh(&queue);
+                result?;
             }
-            state.refresh(&queue);
             Ok(())
         })
         .await
@@ -181,5 +182,31 @@ mod tests {
         let spool = Spool::open(directory.path(), 5).await.unwrap();
         assert_eq!(spool.oldest().await.unwrap().unwrap(), b"first");
         assert_eq!(spool.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_directory_sync_updates_counters_and_continues_with_next_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = Spool::open(directory.path(), 100).await.unwrap();
+        spool.push(b"first", 1).await.unwrap();
+        let group = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "group"))
+            .unwrap();
+        spool.push(b"second", 1).await.unwrap();
+        // Без права чтения файл удаляется, но каталог нельзя открыть для fsync.
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::File::open(&group).is_ok() {
+            return; // root не ограничен правами
+        }
+        assert!(matches!(spool.remove_oldest().await, Err(Error::Io(_))));
+        assert_eq!((spool.len(), spool.events()), (1, 1));
+        assert_eq!(spool.oldest().await.unwrap().unwrap(), b"second");
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o700)).unwrap();
+        spool.remove_oldest().await.unwrap();
+        assert!(spool.is_empty() && !group.exists());
     }
 }

@@ -54,6 +54,8 @@ pub struct Queue {
     max_events: u64,
     max_entries: usize,
     next_seq: u64,
+    /// Файл уже удалён, но удаление ещё не синхронизировано с диском.
+    unsynced: Option<Entry>,
     // Каталог принадлежит одному процессу, в том числе во время восстановления.
     _lock: File,
 }
@@ -111,7 +113,9 @@ impl Queue {
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| invalid("invalid spool group"))?;
+                let mut empty = true;
                 for part in fs::read_dir(&path)? {
+                    empty = false;
                     let part = part?;
                     let part_path = part.path();
                     let (number, events) =
@@ -126,6 +130,10 @@ impl Queue {
                     if files.len() > max_entries {
                         return Err(Error::TooLarge);
                     }
+                }
+                // Остановка между удалением последней части и самого каталога.
+                if empty {
+                    fs::remove_dir(&path)?;
                 }
             }
             if files.len() > max_entries {
@@ -165,6 +173,7 @@ impl Queue {
             max_events,
             max_entries,
             next_seq,
+            unsynced: None,
             _lock: lock,
         };
         atomic_file(&queue.dir, ".next", queue.next_seq.to_string().as_bytes())?;
@@ -283,24 +292,43 @@ impl Queue {
         Ok(body)
     }
 
-    /// Вызывается только после downstream ACK. При ошибке файл не пропускается.
+    /// Вызывается только после downstream ACK. При ошибке удаления файл не пропускается;
+    /// ошибка fsync возвращается, а повтор ACK или следующий ACK завершает синхронизацию.
     pub fn ack(&mut self, entries: &[Entry]) -> Result<(), Error> {
         for expected in entries {
-            if self.files.front() != Some(expected) {
-                return Err(invalid("out of order spool ACK").into());
+            if self.unsynced.as_ref() != Some(expected) {
+                self.sync_removed()?;
+                if self.files.front() != Some(expected) {
+                    return Err(invalid("out of order spool ACK").into());
+                }
+                fs::remove_file(self.dir.join(&expected.path))?;
+                self.files.pop_front();
+                self.bytes -= expected.size;
+                self.events -= expected.events;
+                self.unsynced = Some(expected.clone());
             }
-            let path = self.dir.join(&expected.path);
-            fs::remove_file(&path)?;
-            let parent = path.parent().unwrap();
+            self.sync_removed()?;
+        }
+        Ok(())
+    }
+
+    /// Синхронизирует последнее удаление и убирает опустевший каталог группы.
+    fn sync_removed(&mut self) -> io::Result<()> {
+        let Some(entry) = &self.unsynced else {
+            return Ok(());
+        };
+        let path = self.dir.join(&entry.path);
+        let parent = path.parent().unwrap();
+        if parent.exists() {
             sync_dir(parent)?;
-            self.files.pop_front();
-            self.bytes -= expected.size;
-            self.events -= expected.events;
             if parent != self.dir && fs::read_dir(parent)?.next().is_none() {
                 fs::remove_dir(parent)?;
-                sync_dir(&self.dir)?;
             }
         }
+        if !parent.exists() {
+            sync_dir(&self.dir)?;
+        }
+        self.unsynced = None;
         Ok(())
     }
 
@@ -665,6 +693,46 @@ mod tests {
         .unwrap();
         assert!(matches!(queue.ack(&[entry]), Err(Error::Io(_))));
         assert_eq!(queue.events(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failed_directory_sync_does_not_break_later_acks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(dir.path(), 100, 100).unwrap();
+        queue.append_group([Ok((b"one".to_vec(), 1))]).unwrap();
+        queue.append_group([Ok((b"two".to_vec(), 1))]).unwrap();
+        let entry = queue.entries()[0].clone();
+        let file = queue.dir.join(&entry.path);
+        let group = file.parent().unwrap().to_owned();
+        // Без права чтения файл удаляется, но каталог нельзя открыть для fsync.
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o300)).unwrap();
+        if File::open(&group).is_ok() {
+            return; // root не ограничен правами
+        }
+        assert!(matches!(
+            queue.ack(std::slice::from_ref(&entry)),
+            Err(Error::Io(_))
+        ));
+        assert!(!file.exists());
+        // Удалённый файл больше не читается: очередь продолжается со следующего.
+        assert_eq!(queue.read(&queue.entries()[0], 100).unwrap(), b"two");
+        assert!(queue.ack(std::slice::from_ref(&entry)).is_err());
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o700)).unwrap();
+        queue.ack(&[entry]).unwrap();
+        assert!(!group.exists());
+        let next = queue.entries()[0].clone();
+        queue.ack(&[next]).unwrap();
+        assert_eq!(queue.events(), 0);
+    }
+    #[test]
+    fn empty_group_left_by_a_crash_is_removed_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("00000000000000000004.group");
+        fs::create_dir(&empty).unwrap();
+        let queue = Queue::open(dir.path(), 100, 100).unwrap();
+        assert!(queue.entries().is_empty());
+        assert!(!empty.exists());
     }
     #[test]
     fn metadata_quota_is_enforced_without_losing_existing_files() {
