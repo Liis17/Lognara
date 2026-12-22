@@ -285,6 +285,97 @@ async fn retains_unauthorized_batch_for_retry() {
     assert_eq!(relay.requests.load(Ordering::SeqCst), 2);
 }
 
+async fn post_status(agent: &Agent, body: &'static str) -> StatusCode {
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/logs", agent.addr))
+        .header("content-type", "text/plain")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn wait_accepted(agent: &Agent, body: &'static str) {
+    timeout(WAIT, async {
+        while post_status(agent, body).await != StatusCode::ACCEPTED {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent did not resume intake");
+}
+
+#[tokio::test]
+async fn client_errors_keep_intake_open_and_replay_exact_bytes() {
+    let mut relay = fake_relay(&vec![StatusCode::UNAUTHORIZED; 1000]).await;
+    let agent = start_agent(relay.url.clone(), 1, Duration::from_secs(60)).await;
+
+    send_log(&agent, "text/plain", "first").await;
+    timeout(WAIT, async {
+        while relay.requests.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Ответ 4xx уже обработан, но место в очереди есть.
+    send_log(&agent, "text/plain", "second").await;
+
+    relay.failures.lock().unwrap().clear();
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("first")]);
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("second")]);
+    let bodies = relay.bodies.lock().unwrap();
+    assert!(bodies[..bodies.len() - 1].windows(2).all(|v| v[0] == v[1]));
+}
+
+#[tokio::test]
+async fn intake_resumes_after_transient_spool_write_error() {
+    let mut relay = fake_relay(&[]).await;
+    let agent = start_agent(relay.url.clone(), 1, Duration::from_millis(50)).await;
+    send_log(&agent, "text/plain", "first").await;
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("first")]);
+    // Каталог на месте временного файла: запись номера очереди завершается ошибкой.
+    let obstacle = agent._dir.path().join(".next.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    assert_eq!(
+        post_status(&agent, "lost").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::remove_dir(&obstacle).unwrap();
+
+    wait_accepted(&agent, "recovered").await;
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("recovered")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_ack_keeps_intake_closed_until_the_queue_is_cleared() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut relay = fake_relay(&vec![StatusCode::SERVICE_UNAVAILABLE; 1000]).await;
+    let agent = start_agent(relay.url.clone(), 1, Duration::from_millis(50)).await;
+    send_log(&agent, "text/plain", "one").await;
+    let group = std::fs::read_dir(agent._dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "group"))
+        .unwrap();
+    std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(group.join("probe"), b"").is_ok() {
+        return; // root не ограничен правами
+    }
+    relay.failures.lock().unwrap().clear();
+    // Второе получение той же пачки означает, что первый ACK уже завершился ошибкой.
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("one")]);
+    assert_eq!(payloads(next_batch(&mut relay).await), [text("one")]);
+    assert_eq!(
+        post_status(&agent, "refused").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o700)).unwrap();
+    wait_accepted(&agent, "two").await;
+}
+
 #[tokio::test]
 async fn delivers_remaining_records_on_shutdown() {
     let mut relay = fake_relay(&[]).await;

@@ -75,6 +75,10 @@ impl Sender {
                 }
             }
             let Some(pending) = &self.pending else {
+                // Очередь пуста, неподтверждённых и нечитаемых данных нет: прежний сбой записи прошёл.
+                if self.buffer.len() == 0 {
+                    self.buffer.set_ready(true);
+                }
                 return;
             };
             let request = self
@@ -104,9 +108,6 @@ impl Sender {
                 }
                 Ok(response) => {
                     self.buffer.telemetry.failed();
-                    if response.status().is_client_error() {
-                        self.buffer.set_ready(false);
-                    }
                     warn!(status = %response.status(), "relay rejected batch; exact bytes retained");
                 }
                 Err(e) => {
