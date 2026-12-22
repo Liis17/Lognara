@@ -5,16 +5,24 @@ import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +44,7 @@ class LognaraApi(
         .build(),
     private val responseCache: DeviceResponseCache? = null,
     private val hasNetwork: () -> Boolean = { true },
+    val networkChanges: Flow<Unit> = emptyFlow(),
 ) {
     private val client = client.newBuilder().followRedirects(false).followSslRedirects(false).cache(null).build()
     @Volatile
@@ -51,6 +60,9 @@ class LognaraApi(
         _unreachableSession.value = null
         responseCache?.activate(session)
     }
+
+    suspend fun searchSavedLogs(session: DeviceSession, filter: SavedLogFilter): SavedLogResult =
+        responseCache?.searchLogs(session, filter) ?: SavedLogResult(emptyList(), 0, 0)
 
     suspend fun pair(payload: PairPayload, deviceName: String): PairResult {
         val jsonBody = apiJson.encodeToString(PairRequest(payload.code, deviceName))
@@ -120,8 +132,9 @@ class LognaraApi(
         session: DeviceSession,
         method: String,
         path: String,
-        body: JsonElement,
-    ): DeviceJsonResult<T> = readJson(session, method, path, body, rollingWindow = true) { decodeJson<T>(it) }
+        body: JsonElement? = null,
+        rollingWindow: Boolean = true,
+    ): DeviceJsonResult<T> = readJson(session, method, path, body, rollingWindow) { decodeJson<T>(it) }
 
     private suspend fun <T> readJson(
         session: DeviceSession,
@@ -132,8 +145,12 @@ class LognaraApi(
         decode: (String) -> T,
     ): DeviceJsonResult<T> {
         val cache = responseCache?.takeIf { DeviceApiRoutes.isCacheableRead(method, path) }
-            ?: return DeviceJsonResult(decode(authenticated(session, method, path, body)), body)
+        if (cache == null) {
+            val value = decode(authenticated(session, method, path, body))
+            return DeviceJsonResult(value, body, dataSnapshot(System.currentTimeMillis(), fromCache = false, body))
+        }
         val key = deviceResponseKey(method, path, body, rollingWindow)
+        val requestEpoch = cache.epoch
         val responseBody = try {
             authenticated(session, method, path, body)
         } catch (offline: ApiException.Offline) {
@@ -143,11 +160,13 @@ class LognaraApi(
             } catch (_: ApiException.InvalidResponse) {
                 throw offline
             }
-            return DeviceJsonResult(value, snapshot.requestBody)
+            val request = snapshot.requestBody ?: body
+            return DeviceJsonResult(value, snapshot.requestBody, dataSnapshot(snapshot.capturedAt, fromCache = true, request))
         }
+        val capturedAt = System.currentTimeMillis()
         val value = decode(responseBody)
-        cache.write(session, key, DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }))
-        return DeviceJsonResult(value, body)
+        cache.write(session, key, DeviceResponseSnapshot(responseBody, body.takeIf { rollingWindow }, capturedAt), requestEpoch)
+        return DeviceJsonResult(value, body, dataSnapshot(capturedAt, fromCache = false, body))
     }
 
     suspend fun authenticated(
@@ -166,7 +185,7 @@ class LognaraApi(
     ): ApiHttpResponse {
         val request = authenticatedRequest(session, method, path, body)
         val response = try {
-            if (request.url.host !in setOf("localhost", "127.0.0.1") && !hasNetwork()) {
+            if (!canReachDock(session)) {
                 throw ApiException.Offline()
             }
             execute(request, maxResponseBytes, skipRedirectAndUnauthorizedBodies = true)
@@ -186,6 +205,40 @@ class LognaraApi(
         }
         if (response.status !in 200..299) throw ApiException.Server(response.status, decodeError(response.body))
         return response
+    }
+
+    /** Dock на самом устройстве доступен и без сети. */
+    private fun canReachDock(session: DeviceSession): Boolean = isLoopback(session) || hasNetwork()
+
+    fun isLoopback(session: DeviceSession): Boolean =
+        session.serverUrl.toHttpUrl().host in setOf("localhost", "127.0.0.1")
+
+    /**
+     * Ждёт, пока Dock снова ответит на авторизованный запрос. Появление сети только ускоряет
+     * проверку: сам Dock при этом может оставаться недоступным. [attempt] растёт, если Dock
+     * отвечает на проверку, но данные загрузить не удаётся.
+     */
+    internal suspend fun awaitDock(session: DeviceSession, attempt: Int) {
+        if (attempt == 0 && _unreachableSession.value != session) return
+        coroutineScope {
+            val changes = Channel<Unit>(Channel.CONFLATED)
+            val listener = launch { networkChanges.collect { changes.trySend(Unit) } }
+            var delayMillis = (FIRST_PROBE_MILLIS shl attempt.coerceIn(0, 5)).coerceAtMost(MAX_PROBE_MILLIS)
+            while (true) {
+                val changed = withTimeoutOrNull(delayMillis) { changes.receive() } != null
+                delayMillis = if (changed) FIRST_PROBE_MILLIS else (delayMillis * 2).coerceAtMost(MAX_PROBE_MILLIS)
+                if (!canReachDock(session)) continue
+                try {
+                    getMe(session)
+                    break
+                } catch (_: ApiException.Unauthorized) {
+                    awaitCancellation()
+                } catch (_: IOException) {
+                    // Dock ещё недоступен.
+                }
+            }
+            listener.cancel()
+        }
     }
 
     private fun updateReachability(session: DeviceSession, reachable: Boolean) {
@@ -272,6 +325,8 @@ class LognaraApi(
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val FIRST_PROBE_MILLIS = 3_000L
+        const val MAX_PROBE_MILLIS = 60_000L
         const val AUTH_RESPONSE_BODY_BYTES = 1024 * 1024
         const val DATA_RESPONSE_BODY_BYTES = 4 * 1024 * 1024
     }
@@ -285,5 +340,3 @@ sealed class ApiException(cause: IOException? = null) : IOException(cause) {
     data object TooLarge : ApiException()
     data class Server(val status: Int, val code: String) : ApiException()
 }
-
-internal data class DeviceJsonResult<T>(val value: T, val requestBody: JsonElement?)

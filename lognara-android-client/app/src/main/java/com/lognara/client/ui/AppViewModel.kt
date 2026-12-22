@@ -9,6 +9,9 @@ import com.lognara.client.R
 import com.lognara.client.data.ApiException
 import com.lognara.client.data.AppSettings
 import com.lognara.client.data.AvailableUpdate
+import com.lognara.client.data.CacheLimits
+import com.lognara.client.data.CacheUsage
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.InstallerEvent
 import com.lognara.client.data.LogEvent
@@ -64,6 +67,8 @@ data class AppUpdateUiState(
     val error: String? = null,
 )
 
+data class SelectedEvent(val event: LogEvent, val snapshot: DataSnapshot?)
+
 enum class SettingsError { Network, Server, Redirect, InvalidResponse }
 enum class LoginNotice { DeviceStillListed }
 
@@ -88,7 +93,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     private val _session = MutableStateFlow<DeviceSession?>(null)
     val session = _session.asStateFlow()
 
-    private val _selectedEvents = MutableStateFlow<Map<String, LogEvent>>(emptyMap())
+    private val _selectedEvents = MutableStateFlow<Map<String, SelectedEvent>>(emptyMap())
     val selectedEvents = _selectedEvents.asStateFlow()
 
     private val _issuesRefreshKey = MutableStateFlow(0)
@@ -113,6 +118,9 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         AppSettings(channel = UpdateChannel.from(BuildConfig.UPDATE_CHANNEL)),
     )
     val appSettings = _appSettings.asStateFlow()
+
+    private val _cacheUsage = MutableStateFlow<CacheUsage?>(null)
+    val cacheUsage = _cacheUsage.asStateFlow()
 
     private val _appUpdate = MutableStateFlow(AppUpdateUiState())
     val appUpdate = _appUpdate.asStateFlow()
@@ -187,8 +195,8 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         if (!_pairing.value.isConnecting) _pairing.value = PairingUiState()
     }
 
-    fun selectEvent(event: LogEvent) {
-        _selectedEvents.update { it + (event.id to event) }
+    fun selectEvent(event: LogEvent, snapshot: DataSnapshot?) {
+        _selectedEvents.update { it + (event.id to SelectedEvent(event, snapshot)) }
     }
 
     fun refreshIssues() {
@@ -198,6 +206,29 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     fun setAutoCheck(enabled: Boolean) {
         _appSettings.update { it.copy(autoCheck = enabled) }
         viewModelScope.launch { container.appSettingsStore.setAutoCheck(enabled) }
+    }
+
+    fun refreshCacheUsage() {
+        viewModelScope.launch { _cacheUsage.value = container.responseCache.usage() }
+    }
+
+    fun setCacheLimits(limits: CacheLimits) {
+        viewModelScope.launch {
+            try {
+                container.appSettingsStore.setCacheLimits(limits)
+            } catch (_: IOException) {
+                return@launch
+            }
+            container.responseCache.trim()
+            _cacheUsage.value = container.responseCache.usage()
+        }
+    }
+
+    fun clearCache() {
+        viewModelScope.launch {
+            container.responseCache.clear()
+            _cacheUsage.value = container.responseCache.usage()
+        }
     }
 
     fun setUpdateChannel(channel: UpdateChannel) {

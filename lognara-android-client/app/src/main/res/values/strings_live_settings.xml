@@ -8,6 +8,9 @@
     <string name="live_stream_status_core_error">Core недоступен</string>
     <string name="live_stream_status_disconnected">Поток не подключён</string>
     <string name="live_stream_status_paused">Поток на паузе</string>
+    <string name="live_gap_restoring">Загружаем события, пропущенные при обрыве…</string>
+    <string name="live_gap_incomplete">Пропуск после обрыва восстановлен не полностью. Проверьте этот период в разделе «Логи».</string>
+    <string name="live_gap_dismiss">Скрыть</string>
     <string name="live_filter_level_description">Уровень %1$s, %2$s</string>
     <string name="live_filter_level_enabled">включён</string>
     <string name="live_filter_level_disabled">выключен</string>

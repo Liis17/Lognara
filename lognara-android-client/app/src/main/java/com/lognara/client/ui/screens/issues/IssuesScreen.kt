@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lognara.client.R
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.HistogramBucket
 import com.lognara.client.data.Issue
@@ -85,7 +86,12 @@ import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.DataStateContent
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
+import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
+import com.lognara.client.ui.screens.data.isLoading
 import com.lognara.client.ui.screens.data.localTimestamp
+import com.lognara.client.ui.screens.data.periodLabel
 import com.lognara.client.ui.theme.LognaraPalette
 import com.lognara.client.ui.theme.LognaraSemanticColors
 import java.time.Instant
@@ -107,6 +113,7 @@ fun IssuesScreen(
         IssuesViewModel(api, session)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::reload)
     val content = (state.result as? DataLoadState.Content)?.value
     var sortName by rememberSaveable { mutableStateOf(IssueSort.FREQUENT.name) }
     val sort = IssueSort.entries.firstOrNull { it.name == sortName } ?: IssueSort.FREQUENT
@@ -118,7 +125,7 @@ fun IssuesScreen(
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(
             title = stringResource(R.string.tab_issues),
-            subtitle = stringResource(R.string.issue_subtitle, stringResource(state.range.label)),
+            subtitle = stringResource(R.string.issue_subtitle, periodLabel(state.range, state.result)),
             actions = { SettingsButton(onSettings) },
         )
         ChipRow {
@@ -154,8 +161,14 @@ fun IssuesScreen(
             )
             IssueSortSelector(sort = sort, onSelect = { sortName = it.name })
         }
+        SnapshotNotice(
+            state.result,
+            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            showProgress = false,
+            onRetry = viewModel::reload,
+        )
         PullToRefreshBox(
-            isRefreshing = state.result is DataLoadState.Loading,
+            isRefreshing = state.result.isLoading,
             onRefresh = viewModel::reload,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
@@ -428,12 +441,13 @@ fun IssueDetailsScreen(
     service: String,
     onBack: () -> Unit,
     onStatusChanged: () -> Unit,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
 ) {
     val viewModel: IssueDetailsViewModel = viewModel(key = "issue-${session.deviceId}-$fingerprint-${range.name}-$service") {
         IssueDetailsViewModel(api, session, fingerprint, range, service)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock, state.result.isLoading, viewModel::retry)
     var confirmAction by rememberSaveable { mutableStateOf<IssueAction?>(null) }
     val details = (state.result as? DataLoadState.Content)?.value
 
@@ -449,10 +463,11 @@ fun IssueDetailsScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp),
             ) { }
         } else {
+            SnapshotNotice(state.result, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), onRetry = viewModel::retry)
             IssueDetailsContent(
                 details = details,
-                range = range,
-                onOpenEvent = onOpenEvent,
+                period = periodLabel(range, state.result),
+                onOpenEvent = { event -> onOpenEvent(event, (state.result as? DataLoadState.Content)?.parts?.firstOrNull()) },
                 modifier = Modifier.weight(1f),
             )
             Column(Modifier.fillMaxWidth().background(LognaraPalette.Surface).navigationBarsPadding()) {
@@ -519,7 +534,7 @@ fun IssueDetailsScreen(
 @Composable
 private fun IssueDetailsContent(
     details: IssueDetailsResponse,
-    range: DataRange,
+    period: String,
     onOpenEvent: (LogEvent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -583,7 +598,7 @@ private fun IssueDetailsContent(
             ) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.issue_chart_title), fontSize = 15.sp, fontWeight = FontWeight.W600)
-                    Text(stringResource(range.label), fontSize = 12.sp, color = LognaraPalette.TextMuted)
+                    Text(period, fontSize = 12.sp, color = LognaraPalette.TextMuted)
                 }
                 IssueSparkline(details.issue.buckets, statusColor, height = 48.dp)
             }

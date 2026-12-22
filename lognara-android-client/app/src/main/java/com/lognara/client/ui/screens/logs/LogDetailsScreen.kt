@@ -47,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lognara.client.R
 import com.lognara.client.data.ApiException
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceApiRoutes
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LogEvent
@@ -65,9 +66,18 @@ import com.lognara.client.ui.components.SegmentedSelector
 import com.lognara.client.ui.components.SectionLabel
 import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
+import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
+import com.lognara.client.ui.screens.data.failed
+import com.lognara.client.ui.screens.data.isLoading
+import com.lognara.client.ui.screens.data.loadErrorText
+import com.lognara.client.ui.screens.data.loaded
 import com.lognara.client.ui.screens.data.localTimestamp
+import com.lognara.client.ui.screens.data.startLoading
 import com.lognara.client.ui.theme.LognaraPalette
 import java.util.concurrent.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -85,7 +95,7 @@ private enum class AttributeView { Table, Json }
 private val attributesJson = Json { prettyPrint = true }
 
 @Composable
-fun EventDetailScreen(event: LogEvent, onBack: () -> Unit, onOpenTrace: (LogEvent) -> Unit) {
+fun EventDetailScreen(event: LogEvent, snapshot: DataSnapshot?, onBack: () -> Unit, onOpenTrace: (LogEvent) -> Unit) {
     val context = LocalContext.current
     var attributeView by rememberSaveable { mutableStateOf(AttributeView.Table) }
     val jsonAttributes = remember(event.attributes) {
@@ -123,6 +133,7 @@ fun EventDetailScreen(event: LogEvent, onBack: () -> Unit, onOpenTrace: (LogEven
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            snapshot?.let { SnapshotNotice(DataLoadState.Content(event, listOf(it.copy(from = null, to = null)))) }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -389,6 +400,7 @@ class TraceDetailViewModel(
 ) : ViewModel() {
     private val _state = MutableStateFlow<DataLoadState<SearchResponse>>(DataLoadState.Loading)
     val state = _state.asStateFlow()
+    private var loadJob: Job? = null
 
     init {
         load()
@@ -397,21 +409,22 @@ class TraceDetailViewModel(
     fun retry() = load()
 
     private fun load() {
-        _state.value = DataLoadState.Loading
-        viewModelScope.launch {
+        loadJob?.cancel()
+        _state.value = _state.value.startLoading(sameRequest = true)
+        loadJob = viewModelScope.launch {
             try {
-                val response = api.authenticatedJson<SearchResponse>(
+                val response = api.authenticatedJsonWithRequest<SearchResponse>(
                     session,
                     "GET",
                     DeviceApiRoutes.trace(traceId, from, to),
                 )
-                _state.value = DataLoadState.Content(response)
+                _state.value = _state.value.loaded(response.value, listOf(response.snapshot))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = DataLoadState.Error
+            } catch (exception: Exception) {
+                _state.value = _state.value.failed(exception)
             }
         }
     }
@@ -425,12 +438,13 @@ fun TraceDetailScreen(
     from: String,
     to: String,
     onBack: () -> Unit,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
 ) {
     val viewModel: TraceDetailViewModel = viewModel(key = "trace-${session.deviceId}-$traceId-$from-$to") {
         TraceDetailViewModel(api, session, traceId, from, to)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    RefreshWhenDockReturns(api, session, state.awaitsDock, state.isLoading, viewModel::retry)
 
     Column(
         Modifier.fillMaxSize()
@@ -445,18 +459,20 @@ fun TraceDetailScreen(
                 text = stringResource(R.string.data_loading),
                 modifier = Modifier.fillMaxSize(),
             )
-            DataLoadState.Error -> DetailState(
-                text = stringResource(R.string.data_load_error),
+            is DataLoadState.Error -> DetailState(
+                text = loadErrorText(result),
                 actionText = stringResource(R.string.retry),
                 onAction = viewModel::retry,
                 modifier = Modifier.fillMaxSize(),
             )
             is DataLoadState.Content -> if (result.value.events.isEmpty()) {
+                SnapshotNotice(result, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 DetailState(
                     text = stringResource(R.string.trace_empty),
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
+                SnapshotNotice(result, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
@@ -467,7 +483,7 @@ fun TraceDetailScreen(
                             isFirst = index == 0,
                             isLast = index == result.value.events.lastIndex,
                         ) {
-                            TraceEventRow(event = event, onClick = { onOpenEvent(event) })
+                            TraceEventRow(event = event, onClick = { onOpenEvent(event, result.parts.firstOrNull()) })
                         }
                     }
                 }

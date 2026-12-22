@@ -1,0 +1,29 @@
+<resources>
+    <string name="saved_data_section">Сохранённые данные</string>
+    <string name="saved_data_size">Занято %1$s МиБ, ответов: %2$d</string>
+    <string name="saved_data_size_loading">Подсчитываем размер…</string>
+    <string name="saved_data_description">Зашифрованные ответы Dock для просмотра без связи. Хранится не больше 128 последних.</string>
+    <string name="saved_data_limit">Лимит объёма</string>
+    <string name="saved_data_mebibytes">%1$d МиБ</string>
+    <string name="saved_data_age">Срок хранения</string>
+    <string name="saved_data_days">%1$d дн.</string>
+    <string name="saved_data_age_unlimited">Без срока</string>
+    <string name="saved_data_clear">Очистить</string>
+    <string name="saved_data_clear_title">Очистить сохранённые данные?</string>
+    <string name="saved_data_clear_message">Без связи с Dock ранее загруженные экраны станут недоступны. Устройство останется подключённым.</string>
+    <string name="snapshot_saved">Сохранённые данные от %1$s</string>
+    <string name="snapshot_mixed">Данные сохранены в разное время: от %1$s до %2$s</string>
+    <string name="snapshot_partial">Часть данных сохранена %1$s</string>
+    <string name="snapshot_period">Период: %1$s</string>
+    <string name="snapshot_refresh_failed">Обновить данные не удалось: запрос завершился ошибкой.</string>
+    <string name="data_offline_missing">Нет связи с Dock, а для этого запроса ничего не сохранено. Загрузка повторится после восстановления связи.</string>
+    <string name="saved_logs_source_dock">Dock</string>
+    <string name="saved_logs_source_device">На устройстве</string>
+    <string name="saved_logs_range_all">Все</string>
+    <string name="saved_logs_searching">Ищем в сохранённых логах…</string>
+    <string name="saved_logs_none">На устройстве нет сохранённых логов.</string>
+    <string name="saved_logs_no_match">Совпадений нет. Проверено сохранённых событий: %1$d.</string>
+    <string name="saved_logs_found">Найдено %1$d из %2$d сохранённых событий</string>
+    <string name="saved_logs_limited">Показаны %1$d самых новых. Уточните фильтры, чтобы увидеть остальные.</string>
+    <string name="saved_logs_scope">Поиск идёт только по ранее загруженным событиям, это не весь журнал.</string>
+</resources>

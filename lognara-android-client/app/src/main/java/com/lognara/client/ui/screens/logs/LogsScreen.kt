@@ -26,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lognara.client.R
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LevelCounts
 import com.lognara.client.data.LogEvent
@@ -72,14 +74,21 @@ import com.lognara.client.ui.components.RowDivider
 import com.lognara.client.ui.components.ScreenHeader
 import com.lognara.client.ui.components.SearchField
 import com.lognara.client.ui.components.SectionLabel
+import com.lognara.client.ui.components.SegmentedSelector
 import com.lognara.client.ui.components.SettingsButton
 import com.lognara.client.ui.components.levelColor
 import com.lognara.client.ui.components.monoStyle
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.RangeSelector
+import com.lognara.client.ui.screens.data.RefreshWhenDockReturns
+import com.lognara.client.ui.screens.data.SnapshotNotice
+import com.lognara.client.ui.screens.data.awaitsDock
 import com.lognara.client.ui.screens.data.formatDataNumber
+import com.lognara.client.ui.screens.data.isLoading
+import com.lognara.client.ui.screens.data.loadErrorText
 import com.lognara.client.ui.screens.data.localTimestamp
+import com.lognara.client.ui.screens.data.periodLabel
 import com.lognara.client.ui.theme.LognaraPalette
 import java.net.URI
 import java.time.Instant
@@ -92,7 +101,7 @@ import java.util.Locale
 fun LogsScreen(
     api: LognaraApi,
     session: DeviceSession,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
     onSettings: () -> Unit,
 ) {
     val viewModel: LogsViewModel = viewModel(key = "logs-${session.deviceId}") {
@@ -101,8 +110,25 @@ fun LogsScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf(state.query) }
     var service by rememberSaveable { mutableStateOf(state.service) }
+    var savedOnly by rememberSaveable { mutableStateOf(false) }
+    var savedRange by rememberSaveable { mutableStateOf<DataRange?>(null) }
+    val savedLogs: SavedLogsViewModel = viewModel(key = "saved-logs-${session.deviceId}") {
+        SavedLogsViewModel(api, session)
+    }
+    val savedResult by savedLogs.result.collectAsStateWithLifecycle()
+    fun search() {
+        if (savedOnly) {
+            savedLogs.search(query, service, state.levels, savedRange)
+        } else {
+            viewModel.search(query, service)
+        }
+    }
     var serviceDialog by rememberSaveable { mutableStateOf(false) }
     var serviceDraft by rememberSaveable { mutableStateOf("") }
+    RefreshWhenDockReturns(api, session, state.result.awaitsDock && !savedOnly, state.result.isLoading, viewModel::reload)
+    LaunchedEffect(savedOnly, savedRange, state.levels) {
+        if (savedOnly) savedLogs.search(query, service, state.levels, savedRange)
+    }
     val host = remember(session.serverUrl) {
         runCatching { URI(session.serverUrl).host }.getOrNull() ?: session.serverUrl
     }
@@ -125,18 +151,41 @@ fun LogsScreen(
                 value = query,
                 onValueChange = { query = it },
                 placeholder = stringResource(R.string.logs_search_label),
-                onSearch = { viewModel.search(query, service) },
+                onSearch = { search() },
                 trailing = { FieldHint(stringResource(R.string.logs_service_hint)) },
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
+        item(key = "space-source") { Spacer(Modifier.height(12.dp)) }
+        item {
+            SegmentedSelector(
+                options = listOf(false, true),
+                selected = savedOnly,
+                label = { saved -> stringResource(if (saved) R.string.saved_logs_source_device else R.string.saved_logs_source_dock) },
+                onSelect = { saved ->
+                    savedOnly = saved
+                    if (saved) search() else viewModel.applySearch(query, service)
+                },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
         item(key = "space-range") { Spacer(Modifier.height(12.dp)) }
         item {
-            RangeSelector(
-                selected = state.range,
-                onSelect = viewModel::setRange,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
+            if (savedOnly) {
+                SegmentedSelector(
+                    options = DataRange.entries + null,
+                    selected = savedRange,
+                    label = { range -> stringResource(range?.label ?: R.string.saved_logs_range_all) },
+                    onSelect = { savedRange = it },
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            } else {
+                RangeSelector(
+                    selected = state.range,
+                    onSelect = viewModel::setRange,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
         }
         item(key = "space-filters") { Spacer(Modifier.height(12.dp)) }
         item {
@@ -167,6 +216,7 @@ fun LogsScreen(
                         onClick = {
                             viewModel.setLevels(
                                 if (level in state.levels) state.levels - level else state.levels + level,
+                                reload = !savedOnly,
                             )
                         },
                     )
@@ -175,22 +225,29 @@ fun LogsScreen(
         }
         item(key = "space-results") { Spacer(Modifier.height(12.dp)) }
 
-        when (val result = state.result) {
+        if (savedOnly) savedLogItems(savedResult, onOpenEvent) else when (val result = state.result) {
             DataLoadState.Loading -> item {
                 LogsStateCard(loading = true, text = stringResource(R.string.data_loading))
             }
-            DataLoadState.Error -> item {
+            is DataLoadState.Error -> item {
                 LogsStateCard(
-                    text = stringResource(R.string.data_load_error),
+                    text = loadErrorText(result),
                     actionText = stringResource(R.string.retry),
                     onAction = viewModel::reload,
                 )
             }
             is DataLoadState.Content -> {
                 val data = result.value
+                item(key = "snapshot") {
+                    SnapshotNotice(
+                        result,
+                        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                        onRetry = viewModel::reload,
+                    )
+                }
                 data.summary?.let { summary ->
                     item(key = "summary") {
-                        SummaryCard(summary = summary, range = state.range, modifier = Modifier.padding(horizontal = 16.dp))
+                        SummaryCard(summary = summary, range = state.range, period = periodLabel(state.range, result), modifier = Modifier.padding(horizontal = 16.dp))
                     }
                     item(key = "space-summary") { Spacer(Modifier.height(12.dp)) }
                 }
@@ -228,7 +285,7 @@ fun LogsScreen(
                             isLast = index == data.events.lastIndex,
                             modifier = Modifier.padding(horizontal = 16.dp),
                         ) {
-                            EventListRow(event = event, onClick = { onOpenEvent(event) })
+                            EventListRow(event = event, onClick = { onOpenEvent(event, data.pageSnapshots[event.id] ?: result.parts.firstOrNull()) })
                         }
                     }
                     if (state.pagingError || data.nextCursor != null) {
@@ -272,7 +329,7 @@ fun LogsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     service = serviceDraft.trim()
-                    viewModel.search(query, service)
+                    search()
                     serviceDialog = false
                 }) {
                     Text(stringResource(R.string.logs_service_apply))
@@ -282,7 +339,7 @@ fun LogsScreen(
                 TextButton(onClick = {
                     service = ""
                     serviceDraft = ""
-                    viewModel.search(query, service)
+                    search()
                     serviceDialog = false
                 }) {
                     Text(stringResource(R.string.logs_service_all_action))
@@ -317,9 +374,9 @@ private fun LevelFilterPill(level: LogLevel, selected: Boolean, onClick: () -> U
 }
 
 @Composable
-private fun SummaryCard(summary: SummaryResponse, range: DataRange, modifier: Modifier = Modifier) {
+private fun SummaryCard(summary: SummaryResponse, range: DataRange, period: String, modifier: Modifier = Modifier) {
     val locale = LocalLocale.current.platformLocale
-    val chartDescription = stringResource(R.string.logs_chart_description, stringResource(range.label))
+    val chartDescription = stringResource(R.string.logs_chart_description, period)
     val levels = listOf(
         LogLevel.TRACE,
         LogLevel.DEBUG,
@@ -336,7 +393,7 @@ private fun SummaryCard(summary: SummaryResponse, range: DataRange, modifier: Mo
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                SectionLabel(stringResource(R.string.logs_summary_title, stringResource(range.label)))
+                SectionLabel(stringResource(R.string.logs_summary_title, period))
                 Text(
                     formatDataNumber(summary.total, locale),
                     fontSize = 26.sp,
@@ -454,7 +511,7 @@ private fun SummaryChart(buckets: List<SummaryBucket>, levels: List<LogLevel>, c
 }
 
 @Composable
-private fun LogsStateCard(
+internal fun LogsStateCard(
     text: String,
     loading: Boolean = false,
     actionText: String? = null,

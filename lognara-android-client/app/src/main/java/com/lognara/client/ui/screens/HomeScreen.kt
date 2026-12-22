@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.lognara.client.R
 import com.lognara.client.data.ApiException
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceApiRoutes
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.Issue
@@ -28,6 +29,7 @@ import com.lognara.client.data.apiJson
 import com.lognara.client.ui.components.BottomNavItem
 import com.lognara.client.ui.components.LognaraBottomBar
 import com.lognara.client.ui.screens.data.DataRange
+import com.lognara.client.ui.screens.data.LocalDockUnreachable
 import com.lognara.client.ui.screens.data.timeWindow
 import com.lognara.client.ui.screens.infra.InfrastructureScreen
 import com.lognara.client.ui.screens.issues.IssuesScreen
@@ -43,7 +45,7 @@ fun HomeScreen(
     session: DeviceSession,
     api: LognaraApi,
     onSettings: () -> Unit,
-    onOpenEvent: (LogEvent) -> Unit,
+    onOpenEvent: (LogEvent, DataSnapshot?) -> Unit,
     onOpenIssue: (Issue, DataRange, String) -> Unit,
     issuesRefreshKey: Int,
     onIssueStatusChanged: () -> Unit,
@@ -52,8 +54,10 @@ fun HomeScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var openIssues by rememberSaveable { mutableStateOf<Long?>(null) }
 
-    // Бейдж «Проблемы»: число открытых проблем за 24 ч, обновляется после resolve/reopen.
-    LaunchedEffect(session.deviceId, issuesRefreshKey) {
+    // Бейдж «Проблемы»: число открытых проблем за 24 ч, обновляется после resolve/reopen и возврата Dock.
+    val dockUnreachable = LocalDockUnreachable.current
+    LaunchedEffect(session.deviceId, issuesRefreshKey, dockUnreachable) {
+        if (dockUnreachable) return@LaunchedEffect
         openIssues = try {
             val request = buildIssueSearchRequest(
                 timeWindow(DataRange.TwentyFourHours),
@@ -61,13 +65,14 @@ fun HomeScreen(
                 IssueStatus.OPEN,
                 "",
             ).copy(limit = 1)
-            api.authenticatedJson<IssueResponse>(
+            val result = api.authenticatedJsonWithRequest<IssueResponse>(
                 session,
                 "POST",
                 DeviceApiRoutes.ISSUE_SEARCH,
                 apiJson.encodeToJsonElement(IssueSearchRequest.serializer(), request),
-                rollingWindow = true,
-            ).counts.open
+            )
+            // У счётчика нет места для даты снимка, поэтому сохранённое число за текущее не выдаётся.
+            if (result.snapshot.fromCache) openIssues else result.value.counts.open
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: ApiException.Unauthorized) {

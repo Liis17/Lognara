@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lognara.client.data.ApiException
 import com.lognara.client.data.DeviceApiRoutes
+import com.lognara.client.data.DeviceJsonResult
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.MetricFavoritesResponse
 import com.lognara.client.data.MetricKey
@@ -19,11 +20,15 @@ import com.lognara.client.data.apiJson
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.TimeWindow
+import com.lognara.client.ui.screens.data.failed
+import com.lognara.client.ui.screens.data.loaded
+import com.lognara.client.ui.screens.data.startLoading
 import com.lognara.client.ui.screens.data.timeWindow
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -33,7 +38,8 @@ data class FavoriteMetric(val key: MetricKey, val metric: SeriesMetric?)
 
 data class MetricsOverview(val favorites: List<FavoriteMetric>, val sources: List<MetricSource>)
 
-data class MetricsUiState(val miniRange: DataRange = DataRange.TwentyFourHours)
+/** [refreshKey] растёт при обновлении экрана, чтобы мини-графики обновились вместе с ним. */
+data class MetricsUiState(val miniRange: DataRange = DataRange.TwentyFourHours, val refreshKey: Int = 0)
 
 fun seriesStepSeconds(range: DataRange): Long = when (range) {
     DataRange.FifteenMinutes -> 10
@@ -85,6 +91,10 @@ class MetricsViewModel(private val api: LognaraApi, private val session: DeviceS
     private val _state = MutableStateFlow(MetricsUiState())
     val state = _state.asStateFlow()
 
+    /** Метка держится до успешной загрузки, чтобы повторы не начинали отсчёт задержки заново. */
+    private val _previewsAwaitingDock = MutableStateFlow<Set<String>>(emptySet())
+    val previewsAwaitingDock = _previewsAwaitingDock.asStateFlow()
+
     private val previewSemaphore = Semaphore(2)
     private var overviewJob: Job? = null
     private var catalogJob: Job? = null
@@ -98,92 +108,100 @@ class MetricsViewModel(private val api: LognaraApi, private val session: DeviceS
     }
 
     fun selectSource(source: MetricSource?) {
+        val sameSource = _selectedSource.value == source
         _selectedSource.value = source
         if (source == null) {
             catalogJob?.cancel()
             _catalog.value = DataLoadState.Content(emptyList())
         } else {
-            loadCatalog(source)
+            loadCatalog(source, sameSource)
         }
+    }
+
+    fun setPreviewAwaitingDock(metric: String, awaiting: Boolean) {
+        _previewsAwaitingDock.update { if (awaiting) it + metric else it - metric }
     }
 
     fun reload() {
         overviewJob?.cancel()
-        catalogJob?.cancel()
-        _overview.value = DataLoadState.Loading
-        if (_selectedSource.value != null) _catalog.value = DataLoadState.Loading
+        _overview.value = _overview.value.startLoading(sameRequest = true)
+        _state.value = _state.value.copy(refreshKey = _state.value.refreshKey + 1)
+        reloadCatalog()
         overviewJob = viewModelScope.launch {
             try {
-                val favorites = api.authenticatedJson<MetricFavoritesResponse>(
+                val favoritesResult = api.authenticatedJsonWithRequest<MetricFavoritesResponse>(
                     session,
                     "GET",
                     DeviceApiRoutes.FAVORITES,
-                ).keys
-                val found = if (favorites.isEmpty()) {
-                    emptyMap()
+                )
+                val favorites = favoritesResult.value.keys
+                val foundResult = if (favorites.isEmpty()) {
+                    null
                 } else {
-                    api.authenticatedJson<SeriesMetricsResponse>(
+                    api.authenticatedJsonWithRequest<SeriesMetricsResponse>(
                         session,
                         "POST",
                         DeviceApiRoutes.SERIES_LOOKUP,
                         apiJson.encodeToJsonElement(MetricLookupRequest.serializer(), MetricLookupRequest(favorites)),
-                    ).metrics.associateBy(::metricIdentity)
+                        rollingWindow = false,
+                    )
                 }
-                val sources = api.authenticatedJson<MetricSourcesResponse>(
+                val found = foundResult?.value?.metrics.orEmpty().associateBy(::metricIdentity)
+                val sourcesResult = api.authenticatedJsonWithRequest<MetricSourcesResponse>(
                     session,
                     "GET",
                     DeviceApiRoutes.SERIES_SOURCES,
-                ).sources
-                _overview.value = DataLoadState.Content(
+                )
+                val sources = sourcesResult.value.sources
+                _overview.value = _overview.value.loaded(
                     MetricsOverview(
                         favorites = favorites.map { key -> FavoriteMetric(key, found[metricIdentity(key)]) },
                         sources = sources.sortedWith(compareBy(MetricSource::server, MetricSource::service)),
                     ),
+                    listOfNotNull(favoritesResult.snapshot, foundResult?.snapshot, sourcesResult.snapshot),
                 )
-                _selectedSource.value?.let(::loadCatalog)
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _overview.value = DataLoadState.Error
+            } catch (exception: Exception) {
+                _overview.value = _overview.value.failed(exception)
             }
         }
     }
 
     fun reloadCatalog() {
-        _selectedSource.value?.let(::loadCatalog)
+        _selectedSource.value?.let { loadCatalog(it, sameSource = true) }
     }
 
-    suspend fun loadPreview(metric: SeriesMetric, range: DataRange): SeriesReply = previewSemaphore.withPermit {
+    internal suspend fun loadPreview(metric: SeriesMetric, range: DataRange): DeviceJsonResult<SeriesReply> = previewSemaphore.withPermit {
         val window = timeWindow(range)
         val query = buildSeriesQuery(metric, window, range)
-        api.authenticatedJson(
+        api.authenticatedJsonWithRequest(
             session,
             "POST",
             DeviceApiRoutes.SERIES_QUERY,
             apiJson.encodeToJsonElement(SeriesQuery.serializer(), query),
-            rollingWindow = true,
         )
     }
 
-    private fun loadCatalog(source: MetricSource) {
+    private fun loadCatalog(source: MetricSource, sameSource: Boolean) {
         catalogJob?.cancel()
-        _catalog.value = DataLoadState.Loading
+        _catalog.value = _catalog.value.startLoading(sameSource)
         catalogJob = viewModelScope.launch {
             try {
-                val response = api.authenticatedJson<SeriesMetricsResponse>(
+                val response = api.authenticatedJsonWithRequest<SeriesMetricsResponse>(
                     session,
                     "GET",
                     DeviceApiRoutes.seriesList(source.server, source.service),
                 )
-                _catalog.value = DataLoadState.Content(response.metrics)
+                _catalog.value = _catalog.value.loaded(response.value.metrics, listOf(response.snapshot))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _catalog.value = DataLoadState.Error
+            } catch (exception: Exception) {
+                _catalog.value = _catalog.value.failed(exception)
             }
         }
     }
@@ -207,6 +225,7 @@ class MetricDetailsViewModel(
 ) : ViewModel() {
     private val _state = MutableStateFlow(MetricDetailsUiState())
     val state = _state.asStateFlow()
+    private var loadedChart: Triple<DataRange, String, String>? = null
     private var metricJob: Job? = null
     private var chartJob: Job? = null
 
@@ -247,26 +266,28 @@ class MetricDetailsViewModel(
     private fun loadMetric() {
         metricJob?.cancel()
         chartJob?.cancel()
-        _state.value = _state.value.copy(metric = DataLoadState.Loading, chart = DataLoadState.Loading)
+        _state.value = _state.value.copy(metric = _state.value.metric.startLoading(sameRequest = true))
         metricJob = viewModelScope.launch {
             try {
-                val response = api.authenticatedJson<SeriesMetricsResponse>(
+                val response = api.authenticatedJsonWithRequest<SeriesMetricsResponse>(
                     session,
                     "POST",
                     DeviceApiRoutes.SERIES_LOOKUP,
                     apiJson.encodeToJsonElement(MetricLookupRequest.serializer(), MetricLookupRequest(listOf(key))),
+                    rollingWindow = false,
                 )
-                val metric = response.metrics.singleOrNull {
+                val metric = response.value.metrics.singleOrNull {
                     it.server == key.server && it.service == key.service && it.name == key.name && it.origin == key.origin
                 }
-                _state.value = _state.value.copy(metric = DataLoadState.Content(metric))
-                metric?.let(::loadChart)
+                _state.value = _state.value.copy(metric = _state.value.metric.loaded(metric, listOf(response.snapshot)))
+                reloadForCurrentMetric()
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(metric = DataLoadState.Error)
+            } catch (exception: Exception) {
+                _state.value = _state.value.copy(metric = _state.value.metric.failed(exception))
+                reloadForCurrentMetric()
             }
         }
     }
@@ -281,23 +302,24 @@ class MetricDetailsViewModel(
             split = current.split,
             environment = current.environment,
         )
-        _state.value = current.copy(chart = DataLoadState.Loading)
+        val chartQuery = Triple(current.range, current.split, current.environment)
+        _state.value = current.copy(chart = current.chart.startLoading(chartQuery == loadedChart))
+        loadedChart = chartQuery
         chartJob = viewModelScope.launch {
             try {
-                val chart = api.authenticatedJson<SeriesReply>(
+                val chart = api.authenticatedJsonWithRequest<SeriesReply>(
                     session,
                     "POST",
                     DeviceApiRoutes.SERIES_QUERY,
                     apiJson.encodeToJsonElement(SeriesQuery.serializer(), request),
-                    rollingWindow = true,
                 )
-                _state.value = _state.value.copy(chart = DataLoadState.Content(chart))
+                _state.value = _state.value.copy(chart = _state.value.chart.loaded(chart.value, listOf(chart.snapshot)))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(chart = DataLoadState.Error)
+            } catch (exception: Exception) {
+                _state.value = _state.value.copy(chart = _state.value.chart.failed(exception))
             }
         }
     }

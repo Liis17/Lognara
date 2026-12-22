@@ -3,6 +3,7 @@ package com.lognara.client.ui.screens.logs
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lognara.client.data.ApiException
+import com.lognara.client.data.DataSnapshot
 import com.lognara.client.data.DeviceApiRoutes
 import com.lognara.client.data.DeviceSession
 import com.lognara.client.data.LogEvent
@@ -17,7 +18,10 @@ import com.lognara.client.data.apiJson
 import com.lognara.client.ui.screens.data.DataLoadState
 import com.lognara.client.ui.screens.data.DataRange
 import com.lognara.client.ui.screens.data.TimeWindow
+import com.lognara.client.ui.screens.data.failed
 import com.lognara.client.ui.screens.data.intervalSeconds
+import com.lognara.client.ui.screens.data.loaded
+import com.lognara.client.ui.screens.data.startLoading
 import com.lognara.client.ui.screens.data.timeWindow
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
@@ -32,6 +36,8 @@ data class LogPageData(
     val events: List<LogEvent>,
     val nextCursor: String?,
     val summaryRequest: SummaryRequest? = null,
+    /** Снимки догруженных страниц по id события; события первой страницы сюда не входят. */
+    val pageSnapshots: Map<String, DataSnapshot> = emptyMap(),
 )
 
 data class LogsUiState(
@@ -83,11 +89,14 @@ private fun levelValue(level: LogLevel): String = when (level) {
     LogLevel.UNKNOWN -> "unknown"
 }
 
+private data class LogsQuery(val range: DataRange, val service: String, val query: String, val levels: Set<LogLevel>)
+
 class LogsViewModel(private val api: LognaraApi, private val session: DeviceSession) : ViewModel() {
     private val _state = MutableStateFlow(LogsUiState())
     val state = _state.asStateFlow()
     private var loadJob: Job? = null
     private var pagingJob: Job? = null
+    private var loadedQuery: LogsQuery? = null
 
     init {
         load()
@@ -99,10 +108,10 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         load()
     }
 
-    fun setLevels(levels: Set<LogLevel>) {
+    fun setLevels(levels: Set<LogLevel>, reload: Boolean = true) {
         if (_state.value.levels == levels) return
         _state.value = _state.value.copy(levels = levels)
-        load()
+        if (reload) load()
     }
 
     fun search(query: String, service: String) {
@@ -110,11 +119,19 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         load()
     }
 
+    /** Возврат из поиска по сохранённым: загружает данные, только если фильтры за это время изменились. */
+    fun applySearch(query: String, service: String) {
+        _state.value = _state.value.copy(query = query, service = service)
+        if (currentQuery() != loadedQuery) load()
+    }
+
     fun reload() = load()
+
+    private fun currentQuery() = with(_state.value) { LogsQuery(range, service.trim(), query.trim(), levels) }
 
     fun loadNextPage() {
         val current = _state.value
-        val data = (current.result as? DataLoadState.Content)?.value ?: return
+        val data = (current.result as? DataLoadState.Content)?.takeUnless { it.refreshing }?.value ?: return
         val cursor = data.nextCursor ?: return
         if (current.loadingMore || current.levels.isEmpty()) return
         val summaryRequest = data.summaryRequest ?: return
@@ -123,17 +140,27 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         pagingJob = viewModelScope.launch {
             try {
                 val request = buildNextPageRequest(summaryRequest, cursor)
-                val next = api.authenticatedJson<SearchResponse>(
+                val page = api.authenticatedJsonWithRequest<SearchResponse>(
                     session,
                     "POST",
                     DeviceApiRoutes.LOG_SEARCH,
                     apiJson.encodeToJsonElement(SearchRequest.serializer(), request),
+                    rollingWindow = false,
                 )
-                val latest = (_state.value.result as? DataLoadState.Content)?.value ?: return@launch
+                val next = page.value
+                val content = _state.value.result as? DataLoadState.Content ?: return@launch
+                val latest = content.value
                 val seen = latest.events.mapTo(HashSet()) { it.id }
-                val appended = latest.events + next.events.filter { seen.add(it.id) }
+                val added = next.events.filter { seen.add(it.id) }
                 _state.value = _state.value.copy(
-                    result = DataLoadState.Content(latest.copy(events = appended, nextCursor = next.next_cursor)),
+                    result = content.copy(
+                        value = latest.copy(
+                            events = latest.events + added,
+                            nextCursor = next.next_cursor,
+                            pageSnapshots = latest.pageSnapshots + added.associate { it.id to page.snapshot },
+                        ),
+                        parts = content.parts + page.snapshot,
+                    ),
                     pagingError = false,
                 )
             } catch (exception: CancellationException) {
@@ -151,6 +178,9 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
     private fun load() {
         loadJob?.cancel()
         pagingJob?.cancel()
+        val query = currentQuery()
+        val sameRequest = query == loadedQuery
+        loadedQuery = query
         if (_state.value.levels.isEmpty()) {
             _state.value = _state.value.copy(
                 result = DataLoadState.Content(LogPageData(null, emptyList(), null)),
@@ -162,7 +192,7 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
         val range = _state.value.range
         val window = timeWindow(range)
         val request = buildSummaryRequest(window, range, _state.value.query, _state.value.service, _state.value.levels)
-        _state.value = _state.value.copy(result = DataLoadState.Loading, loadingMore = false, pagingError = false)
+        _state.value = _state.value.copy(result = _state.value.result.startLoading(sameRequest), loadingMore = false, pagingError = false)
         loadJob = viewModelScope.launch {
             try {
                 val result = api.authenticatedJsonWithRequest<SummaryResponse>(
@@ -176,14 +206,17 @@ class LogsViewModel(private val api: LognaraApi, private val session: DeviceSess
                     ?: request
                 val page = summary.page ?: SearchResponse(emptyList(), null, summary.as_of)
                 _state.value = _state.value.copy(
-                    result = DataLoadState.Content(LogPageData(summary, page.events, page.next_cursor, effectiveRequest)),
+                    result = _state.value.result.loaded(
+                        LogPageData(summary, page.events, page.next_cursor, effectiveRequest),
+                        listOf(result.snapshot),
+                    ),
                 )
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: ApiException.Unauthorized) {
                 return@launch
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(result = DataLoadState.Error)
+            } catch (exception: Exception) {
+                _state.value = _state.value.copy(result = _state.value.result.failed(exception))
             }
         }
     }
